@@ -20,15 +20,15 @@
 #define APP_NAME "Folioverb"
 #define APP_SUBTITLE "Słownictwo z książki"
 #define COL_SPLASH 0xE7DFD0
-#define SPLASH_TIMER "vocab_splash"
+#define SPLASH_TIMER "folioverb_splash"
 #define SPLASH_BRAND_MS 1400
 #define SPLASH_APP_MS 1600
 #define TOP_H 72
 #define FOOT_H 88
 #define MARGIN 18
 #define SAFE_TOP 56
-#define CACHE_DIR "/mnt/ext1/system/book-vocab"
-#define PREFS_PATH "/mnt/ext1/system/vocab.ini"
+#define CACHE_DIR "/mnt/ext1/system/folioverb"
+#define PREFS_PATH "/mnt/ext1/system/folioverb.ini"
 
 enum {
   SCR_SPLASH = 0,
@@ -182,11 +182,11 @@ static int hit_button(int x, int y, int bx, int by, int bw, int bh) {
 
 static void find_data_dir(void) {
   const char *candidates[] = {
-    "/mnt/ext1/book-vocab",
-    "/mnt/ext1/applications/book-vocab",
-    "system/mnt/ext1/book-vocab",
-    "/work/system/mnt/ext1/book-vocab",
-    "book-vocab",
+    "/mnt/ext1/folioverb",
+    "/mnt/ext1/applications/folioverb",
+    "system/mnt/ext1/folioverb",
+    "/work/system/mnt/ext1/folioverb",
+    "folioverb",
     "data",
     "."
   };
@@ -198,7 +198,7 @@ static void find_data_dir(void) {
       return;
     }
   }
-  safe_copy(g.data_dir, sizeof(g.data_dir), "/mnt/ext1/book-vocab");
+  safe_copy(g.data_dir, sizeof(g.data_dir), "/mnt/ext1/folioverb");
 }
 
 static void save_prefs(void) {
@@ -262,7 +262,7 @@ static int ensure_lexicon(void) {
   size_t sz = 0;
   unsigned char *buf = read_all(path, &sz);
   if (!buf) {
-    safe_copy(g.status, sizeof(g.status), "Brak słownika. Skopiuj katalog book-vocab.");
+    safe_copy(g.status, sizeof(g.status), "Brak słownika. Skopiuj katalog folioverb.");
     return 0;
   }
   int ok = lexicon_load_mem(&g.lex, buf, sz);

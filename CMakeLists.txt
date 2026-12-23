@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.21)
 
 # cmake -DCMAKE_TOOLCHAIN_FILE=/SDK/share/cmake/arm_conf.cmake ..
 
-project(bookvocab C)
+project(folioverb C)
 
 if(NOT CMAKE_CROSSCOMPILING)
   message(WARNING "PocketBook toolchain missing. "
@@ -43,7 +43,7 @@ endif()
 include_directories(${PB_DEPS}/include ${PB_DEPS}/include/libxml2)
 link_directories(${PB_DEPS}/lib)
 
-add_executable(vocab.app
+add_executable(folioverb.app
   main.c
   epub.c
   lexicon.c
@@ -51,7 +51,7 @@ add_executable(vocab.app
   study.c
 )
 
-target_link_libraries(vocab.app
+target_link_libraries(folioverb.app
   inkview
   freetype
   zip

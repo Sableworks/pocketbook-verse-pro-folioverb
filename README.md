@@ -33,9 +33,9 @@ The app is offline. It does not call a network service and does not use AI on th
 
 The device app is a native InkView program for the **PocketBook Verse Pro Color (B300)**. The on-device UI is in Polish. Other PocketBook models are untested.
 
-Copy `vocab.app` to `applications/` and the `book-vocab` folder with `en-pl.brl` and `de-pl.brl` to `/mnt/ext1/book-vocab/`. Disconnect USB before launching the app.
+Copy `folioverb.app` to `applications/` and the `folioverb` folder with `en-pl.brl` and `de-pl.brl` to `/mnt/ext1/folioverb/`. Disconnect USB before launching the app.
 
-Progress is stored in `/mnt/ext1/system/vocab.ini`. Analysed books are cached in `/mnt/ext1/system/book-vocab/`.
+Progress is stored in `/mnt/ext1/system/folioverb.ini`. Analysed books are cached in `/mnt/ext1/system/folioverb/`.
 
 ## Build from source
 
@@ -52,7 +52,7 @@ Host smoke test:
 
 ```bash
 docker run --rm --platform linux/amd64 -v "$(pwd):/project" -w /project pb-rsvp-builder \
-  -c 'apt-get update -qq && apt-get install -y -qq libzip-dev libxml2-dev >/dev/null && cc -O2 -Wall -I. -I/usr/include/libxml2 -o /tmp/vocab_host tests/host_smoke.c epub.c lexicon.c analyze.c study.c -lzip -lxml2 -lz -lpthread && /tmp/vocab_host'
+  -c 'apt-get update -qq && apt-get install -y -qq libzip-dev libxml2-dev >/dev/null && cc -O2 -Wall -I. -I/usr/include/libxml2 -o /tmp/folioverb_host tests/host_smoke.c epub.c lexicon.c analyze.c study.c -lzip -lxml2 -lz -lpthread && /tmp/folioverb_host'
 ```
 
 ## Licence

@@ -99,9 +99,9 @@ int main(int argc, char **argv) {
   pack.items[0].known = 1;
   if (study_active_count(&pack) != pack.count - 1) return fail("known skip");
   int found_before = pack.found;
-  if (!study_save(&pack, "/tmp/book-vocab-test.svp")) return fail("save");
+  if (!study_save(&pack, "/tmp/folioverb-test.svp")) return fail("save");
   StudyPack loaded;
-  if (!study_load(&loaded, "/tmp/book-vocab-test.svp")) return fail("load");
+  if (!study_load(&loaded, "/tmp/folioverb-test.svp")) return fail("load");
   if (loaded.count != pack.count) return fail("load count");
   if (loaded.found != found_before) return fail("load found");
   study_pack_free(&loaded);
@@ -116,7 +116,7 @@ int main(int argc, char **argv) {
 
   {
     int zerr = 0;
-    zip_t *za = zip_open("/tmp/book-vocab-drm.epub", ZIP_CREATE | ZIP_TRUNCATE, &zerr);
+    zip_t *za = zip_open("/tmp/folioverb-drm.epub", ZIP_CREATE | ZIP_TRUNCATE, &zerr);
     if (!za) return fail("drm zip");
     zip_source_t *src = zip_source_buffer(za, "drm", 3, 0);
     if (!src || zip_file_add(za, "META-INF/encryption.xml", src, ZIP_FL_OVERWRITE) < 0) {
@@ -125,7 +125,7 @@ int main(int argc, char **argv) {
       return fail("drm entry");
     }
     zip_close(za);
-    if (epub_load("/tmp/book-vocab-drm.epub", &book, err, sizeof(err))) {
+    if (epub_load("/tmp/folioverb-drm.epub", &book, err, sizeof(err))) {
       book_free(&book);
       return fail("drm book should fail");
     }
