@@ -1,4 +1,5 @@
 #include "analyze.h"
+#include "gloss.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -115,14 +116,6 @@ static void bare_name(const char *token, char *out, int cap) {
       (unsigned char)out[n - 2] == 0x99 && out[n - 1] == 's') {
     out[n - 4] = '\0';
   }
-}
-
-static int name_gloss(const char *gloss) {
-  if (!gloss) return 0;
-  if (strncasecmp(gloss, "nazwa", 5) == 0) return 1;
-  if (strncasecmp(gloss, "imię", 5) == 0 || strncasecmp(gloss, "imie", 4) == 0) return 1;
-  if (strncasecmp(gloss, "nazwisko", 8) == 0) return 1;
-  return strstr(gloss, "imię") != NULL;
 }
 
 typedef struct {
@@ -255,24 +248,76 @@ static void sentence_clip(char *dst, int cap, const char *src) {
   dst[cut + 3] = '\0';
 }
 
-static int gloss_usable(const char *gloss) {
-  if (!gloss || !gloss[0] || name_gloss(gloss)) return 0;
-  if (strncasecmp(gloss, "prep_phrase", 11) == 0) return 0;
-  if (strncasecmp(gloss, "adv_phrase", 10) == 0) return 0;
-  if (strncasecmp(gloss, "adj_phrase", 10) == 0) return 0;
-  if (strncasecmp(gloss, "noun_phrase", 11) == 0) return 0;
-  if (strncasecmp(gloss, "verb_phrase", 11) == 0) return 0;
-  if (strcasecmp(gloss, "prep_phrase") == 0 || strcasecmp(gloss, "adv_phrase") == 0) return 0;
-  if (strncasecmp(gloss, "verb ", 5) == 0) return 0;
-  if (strncasecmp(gloss, "noun ", 5) == 0) return 0;
-  if (strncasecmp(gloss, "noun,", 5) == 0) return 0;
-  return 1;
-}
-
 static int phrase_wanted(const LexEntry *entry) {
   if (!entry || !gloss_usable(entry->gloss)) return 0;
   if (entry->key && entry->key[0] >= '0' && entry->key[0] <= '9') return 0;
   return strchr(entry->key, ' ') != NULL;
+}
+
+static int level_want(const char *level) {
+  if (level && strcmp(level, "B2") == 0) return 4;
+  if (level && strcmp(level, "C1") == 0) return 5;
+  if (level && strcmp(level, "C2") == 0) return 6;
+  return 3;
+}
+
+static int english_stem(const char *token, char *out, int cap) {
+  char low[96];
+  int n;
+  if (!token || !out || cap < 4) return 0;
+  n = (int)strlen(token);
+  if (n >= (int)sizeof(low)) n = (int)sizeof(low) - 1;
+  for (int i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)token[i];
+    low[i] = (char)((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
+  }
+  low[n] = '\0';
+  if (n > 4 && strcmp(low + n - 3, "ies") == 0) {
+    snprintf(out, (size_t)cap, "%.*sy", n - 3, low);
+    return 1;
+  }
+  if (n > 4 && strcmp(low + n - 3, "ing") == 0) {
+    int stem = n - 3;
+    if (stem > 2 && low[stem - 1] == low[stem - 2]) stem--;
+    else if (stem > 1 && low[stem - 1] != 'e') {
+      snprintf(out, (size_t)cap, "%.*se", stem, low);
+      return 1;
+    }
+    snprintf(out, (size_t)cap, "%.*s", stem, low);
+    return 1;
+  }
+  if (n > 3 && strcmp(low + n - 2, "ed") == 0) {
+    int stem = n - 2;
+    if (stem > 2 && low[stem - 1] == low[stem - 2]) stem--;
+    snprintf(out, (size_t)cap, "%.*s", stem, low);
+    if (stem > 1) return 1;
+  }
+  if (n > 4 && (strcmp(low + n - 2, "er") == 0 || strcmp(low + n - 3, "est") == 0)) {
+    int cut = low[n - 1] == 't' ? 3 : 2;
+    snprintf(out, (size_t)cap, "%.*s", n - cut, low);
+    return 1;
+  }
+  if (n > 3 && low[n - 1] == 's' && low[n - 2] != 's') {
+    snprintf(out, (size_t)cap, "%.*s", n - 1, low);
+    return 1;
+  }
+  return 0;
+}
+
+static int phrase_below_level(const Lexicon *lex, const char *phrase, int want) {
+  char copy[160];
+  int words = 0, below = 0;
+  if (!lex || !phrase || !strchr(phrase, ' ')) return 0;
+  snprintf(copy, sizeof(copy), "%s", phrase);
+  for (char *tok = strtok(copy, " "); tok; tok = strtok(NULL, " ")) {
+    char lemma[128];
+    const LexEntry *entry = lexicon_lookup(lex, tok, lemma, sizeof(lemma));
+    int tag = lexicon_level_rank(entry ? lemma : tok);
+    words++;
+    if (tag > 0 && tag < want) below++;
+    else if (entry && tag == 0 && entry->zipf >= 520) below++;
+  }
+  return words >= 2 && below == words;
 }
 
 static int pack_add(StudyPack *pack, const char *lemma, const char *gloss, const char *surface,
@@ -308,8 +353,173 @@ static int cmp_item(const void *a, const void *b) {
   return strcmp(ia->lemma, ib->lemma);
 }
 
-static int level_is_high(const char *level) {
-  return level && (strcmp(level, "C1") == 0 || strcmp(level, "C2") == 0);
+static void ascii_lower_copy(const char *token, char *out, int cap) {
+  int n = 0;
+  if (!out || cap < 1) return;
+  if (!token) {
+    out[0] = '\0';
+    return;
+  }
+  while (token[n] && n < cap - 1) {
+    unsigned char c = (unsigned char)token[n];
+    out[n] = (char)((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
+    n++;
+  }
+  out[n] = '\0';
+}
+
+static const LexEntry *prefer_english_stem(const Lexicon *lex, const char *token, const LexEntry *entry,
+                                           char *lemma, int lemma_cap) {
+  char low[96], stem[96], resolved[128];
+  int len;
+  if (!entry || !token || !lemma) return entry;
+  ascii_lower_copy(token, low, (int)sizeof(low));
+  len = (int)strlen(low);
+  if (strcmp(lemma, low) != 0 || !english_stem(token, stem, sizeof(stem))) return entry;
+  const LexEntry *found = lexicon_word(lex, stem);
+  if (!found && stem[0] && stem[strlen(stem) - 1] == 'e') {
+    stem[strlen(stem) - 1] = '\0';
+    found = lexicon_word(lex, stem);
+  }
+  if (!found) found = lexicon_lookup(lex, stem, resolved, sizeof(resolved));
+  else snprintf(resolved, sizeof(resolved), "%s", found->key);
+  if (found && strcmp(resolved, low) != 0 &&
+      (found->zipf >= entry->zipf || (len > 3 && strcmp(low + len - 3, "ing") == 0))) {
+    snprintf(lemma, (size_t)lemma_cap, "%s", resolved);
+    return found;
+  }
+  return entry;
+}
+
+static int take_german_adjective(const Lexicon *lex, const char *stem, const LexEntry **entry, char *lemma, int lemma_cap) {
+  char resolved[128];
+  const LexEntry *adj = lexicon_lookup(lex, stem, resolved, sizeof(resolved));
+  if (!adj || !gloss_has_pos(adj->gloss, POS_ADJ)) return 0;
+  *entry = adj;
+  snprintf(lemma, (size_t)lemma_cap, "%s", resolved[0] ? resolved : stem);
+  return 1;
+}
+
+static const LexEntry *repair_german(const Lexicon *lex, char **tokens, int count, int index,
+                                     const LexEntry *entry, char *lemma, int lemma_cap) {
+  char low[96];
+  lexicon_lower(tokens[index], low, sizeof(low));
+  if (entry && german_capital(tokens[index]) && !german_capital(lemma) && strcmp(lemma, low) != 0) {
+    entry = NULL;
+  }
+  if ((!entry || !entry->gloss || !gloss_has_pos(entry->gloss, POS_ADJ)) &&
+      index + 1 < count && tokens[index + 1][0] >= 'A' && tokens[index + 1][0] <= 'Z' &&
+      tokens[index][0] >= 'a' && tokens[index][0] <= 'z') {
+    int ln = (int)strlen(low);
+    const char *cuts[] = { "en", "em", "er", "es", "e" };
+    for (int c = 0; c < 5; c++) {
+      char stem[96];
+      int cut = (int)strlen(cuts[c]);
+      if (ln <= cut + 2 || strcmp(low + ln - cut, cuts[c]) != 0) continue;
+      snprintf(stem, sizeof(stem), "%.*s", ln - cut, low);
+      if (take_german_adjective(lex, stem, &entry, lemma, lemma_cap)) break;
+      {
+        int sn = (int)strlen(stem);
+        if (sn > 2 && (stem[sn - 1] == 'l' || stem[sn - 1] == 'r' || stem[sn - 1] == 'n')) {
+          char grown[96];
+          snprintf(grown, sizeof(grown), "%.*se%c", sn - 1, stem, stem[sn - 1]);
+          if (take_german_adjective(lex, grown, &entry, lemma, lemma_cap)) break;
+        }
+      }
+    }
+  }
+  if (tokens[index][0] >= 'a' && tokens[index][0] <= 'z' &&
+      (!entry || !entry->gloss || !gloss_usable(entry->gloss) || sense_bad(entry->gloss, (int)strlen(entry->gloss))) &&
+      strlen(entry ? lemma : low) > 4) {
+    const char *base = entry ? lemma : low;
+    int ln = (int)strlen(base);
+    if (base[ln - 1] == 't') {
+      char inf[96], resolved[128];
+      snprintf(inf, sizeof(inf), "%.*sen", ln - 1, base);
+      const LexEntry *verb = lexicon_lookup(lex, inf, resolved, sizeof(resolved));
+      if (verb && gloss_usable(verb->gloss)) {
+        entry = verb;
+        snprintf(lemma, (size_t)lemma_cap, "%s", resolved[0] ? resolved : inf);
+      }
+    }
+  }
+  return entry;
+}
+
+static int resolve_base_lemma(const Lexicon *lex, const LexEntry **entry, char *lemma, int lemma_cap) {
+  char base[64], resolved[128];
+  if (!*entry || !(*entry)->gloss || !gloss_base_lemma((*entry)->gloss, base, sizeof(base))) return 1;
+  const LexEntry *found = lexicon_lookup(lex, base, resolved, sizeof(resolved));
+  if (!found) return 0;
+  *entry = found;
+  snprintf(lemma, (size_t)lemma_cap, "%s", resolved[0] ? resolved : base);
+  return 1;
+}
+
+static int book_raw_gloss(const char *lemma, const char *raw, const char **out) {
+  *out = raw;
+  if (strcasecmp(lemma, "Leiste") == 0 && strstr(raw, "pachwina") && strstr(raw, "listwa")) {
+    *out = "listwa; krajka";
+  }
+  if (strcasecmp(lemma, "cabinet") == 0 && strstr(*out, "rada ministrów")) {
+    if (strstr(*out, "szaf")) *out = "szafka, szafa";
+    else return 0;
+  }
+  return 1;
+}
+
+static int retry_german_participle(const Lexicon *lex, const char *lang, const char *surface,
+                                   const LexEntry **entry, char *lemma, int lemma_cap, char *gloss, int gloss_cap) {
+  char inf[96], resolved[128];
+  if (gloss_usable(gloss) || strcmp(lang, "de") != 0) return 1;
+  if (!surface || surface[0] < 'a' || surface[0] > 'z' || !lemma[0] || lemma[strlen(lemma) - 1] != 't') return 1;
+  snprintf(inf, sizeof(inf), "%.*sen", (int)strlen(lemma) - 1, lemma);
+  const LexEntry *verb = lexicon_lookup(lex, inf, resolved, sizeof(resolved));
+  if (!verb) return 1;
+  snprintf(lemma, (size_t)lemma_cap, "%s", resolved[0] ? resolved : inf);
+  study_gloss(lemma, verb->gloss, gloss, gloss_cap, POS_VERB);
+  *entry = verb;
+  return 1;
+}
+
+static void add_phrase(StudyPack *pack, const Lexicon *lex, const char *lang, const char *level,
+                       char **tokens, int index, int plen, const LexEntry *phrase, const char *text) {
+  char surface[80];
+  char gloss[96];
+  if (!phrase || !phrase_wanted(phrase) ||
+      !lexicon_fits_level_lang(lang, phrase->key, phrase->zipf, level) ||
+      phrase_below_level(lex, phrase->key, level_want(level))) {
+    return;
+  }
+  surface[0] = '\0';
+  for (int k = 0; k < plen; k++) {
+    if (k) strncat(surface, " ", sizeof(surface) - strlen(surface) - 1);
+    strncat(surface, tokens[index + k], sizeof(surface) - strlen(surface) - 1);
+  }
+  study_gloss(phrase->key, phrase->gloss, gloss, sizeof(gloss), POS_ANY);
+  if (gloss_usable(gloss)) pack_add(pack, phrase->key, gloss, surface, text, phrase->zipf, 1);
+}
+
+static void score_pack(StudyPack *pack, const char *level) {
+  int want = level_want(level);
+  int target = 420;
+  if (want == 4) target = 370;
+  else if (want == 5) target = 320;
+  else if (want == 6) target = 270;
+  for (int i = 0; i < pack->count; i++) {
+    StudyItem *item = &pack->items[i];
+    int tag = lexicon_level_rank(item->lemma);
+    int dist;
+    if (tag > 0) dist = (tag - want) * 40;
+    else {
+      int z = item->zipf ? item->zipf : 250;
+      dist = z > target ? z - target : target - z;
+    }
+    if (dist < 0) dist = 0;
+    item->score = 520 - dist + item->count * 14;
+    if (item->phrase) item->score += 24;
+  }
+  if (pack->count > 1) qsort(pack->items, (size_t)pack->count, sizeof(StudyItem), cmp_item);
 }
 
 int study_build(const Book *book, const Lexicon *lex, const char *lang, const char *level, StudyPack *pack) {
@@ -326,14 +536,9 @@ int study_build(const Book *book, const Lexicon *lex, const char *lang, const ch
       for (int i = 0; i < n; i++) {
         int plen = 0;
         const LexEntry *phrase = lexicon_phrase_at(lex, tokens, n, i, &plen);
-        if (phrase && phrase_wanted(phrase)) {
-          char surface[80];
-          surface[0] = '\0';
-          for (int k = 0; k < plen; k++) {
-            if (k) strncat(surface, " ", sizeof(surface) - strlen(surface) - 1);
-            strncat(surface, tokens[i + k], sizeof(surface) - strlen(surface) - 1);
-          }
-          pack_add(pack, phrase->key, phrase->gloss, surface, text, phrase->zipf, 1);
+        if (phrase && phrase_wanted(phrase) && lexicon_fits_level_lang(lang, phrase->key, phrase->zipf, level) &&
+            !phrase_below_level(lex, phrase->key, level_want(level))) {
+          add_phrase(pack, lex, lang, level, tokens, i, plen, phrase, text);
           i += plen - 1;
           continue;
         }
@@ -343,19 +548,28 @@ int study_build(const Book *book, const Lexicon *lex, const char *lang, const ch
         if (strcmp(lang, "de") == 0 && i > 0 && starts_upper_name(tokens[i]) && starts_upper_name(tokens[i - 1])) continue;
         char lemma[128];
         const LexEntry *entry = lexicon_lookup(lex, tokens[i], lemma, sizeof(lemma));
+        if (entry && strcmp(lang, "en") == 0) entry = prefer_english_stem(lex, tokens[i], entry, lemma, (int)sizeof(lemma));
+        if (strcmp(lang, "de") == 0) entry = repair_german(lex, tokens, n, i, entry, lemma, (int)sizeof(lemma));
+        if (!resolve_base_lemma(lex, &entry, lemma, (int)sizeof(lemma))) continue;
         if (entry && !gloss_usable(entry->gloss)) continue;
         if (strcmp(lang, "de") == 0) {
           const LexEntry *sep = NULL;
           char sep_lemma[128];
-          if (german_separable(lex, tokens, n, i, &sep, sep_lemma, sizeof(sep_lemma)) &&
-              lexicon_is_hard(sep, level)) {
+          if (entry && german_separable(lex, tokens, n, i, &sep, sep_lemma, sizeof(sep_lemma)) &&
+              lexicon_fits_level_lang(lang, sep->key, sep->zipf, level)) {
             entry = sep;
             snprintf(lemma, sizeof(lemma), "%s", sep_lemma);
           }
         }
         int letter = tokens[i][0] && ((unsigned char)tokens[i][0] >= 0x80 || isalpha((unsigned char)tokens[i][0]));
-        if (entry && letter && gloss_usable(entry->gloss) && lexicon_is_hard(entry, level)) {
-          pack_add(pack, lemma, entry->gloss, tokens[i], text, entry->zipf, strchr(lemma, ' ') != NULL);
+        if (entry && letter && gloss_usable(entry->gloss) &&
+            lexicon_fits_level_lang(lang, lemma, entry->zipf, level)) {
+          char gloss[96];
+          const char *raw = entry->gloss;
+          if (!book_raw_gloss(lemma, raw, &raw)) continue;
+          study_gloss(lemma, raw, gloss, sizeof(gloss), guess_pos(lang, raw, lemma, tokens, n, i));
+          retry_german_participle(lex, lang, tokens[i], &entry, lemma, (int)sizeof(lemma), gloss, (int)sizeof(gloss));
+          if (gloss_usable(gloss)) pack_add(pack, lemma, gloss, tokens[i], text, entry->zipf, strchr(lemma, ' ') != NULL);
         }
       }
       free_tokens(tokens, n);
@@ -363,15 +577,7 @@ int study_build(const Book *book, const Lexicon *lex, const char *lang, const ch
   }
   for (int i = 0; i < names.count; i++) free(names.items[i]);
   free(names.items);
-
-  for (int i = 0; i < pack->count; i++) {
-    StudyItem *item = &pack->items[i];
-    int rarity = 620 - item->zipf;
-    if (rarity < 40) rarity = 40;
-    item->score = rarity + item->count * 18;
-    if (item->phrase) item->score += level_is_high(level) ? 140 : 80;
-  }
-  if (pack->count > 1) qsort(pack->items, (size_t)pack->count, sizeof(StudyItem), cmp_item);
+  score_pack(pack, level);
   pack->found = pack->count;
   pack->full_set = 0;
   if (pack->found > SHORT_SET) pack->count = SHORT_SET;

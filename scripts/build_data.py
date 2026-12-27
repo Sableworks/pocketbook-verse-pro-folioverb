@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import re
 import struct
 from pathlib import Path
 
@@ -140,6 +141,61 @@ def usable_gloss(text: str) -> bool:
     return not low.startswith(META_PREFIX)
 
 
+POS_MARK = re.compile(r"\b(rzecz|czas|przym|przysł|przyim|spójn|zaim)\.\s*")
+BAD_CLAUSE = ("homoseksual", "stosunek seksual", "seksualn")
+
+
+def clip_sense(chunk: str, pos: str) -> str:
+    chunk = (chunk or "").split("•")[0]
+    chunk = re.sub(r"\([^)]*\)", " ", chunk)
+    chunk = re.sub(r"\b(impf|perf|imperf)\b", " ", chunk, flags=re.I)
+    kept = []
+    limit = 2 if pos == "przym" else 3
+    for part in re.split(r"[;]", chunk):
+        part = re.sub(r"\s+", " ", part).strip(" .,")
+        if not part:
+            continue
+        low = part.lower()
+        if any(bad in low for bad in BAD_CLAUSE):
+            continue
+        if low.startswith(("forma ", "imiesłów", "partizip", "past ", "imieslow")):
+            continue
+        if low.startswith(("straße:", "mil.", "mil ")):
+            continue
+        if pos == "przym":
+            bits = [bit.strip() for bit in part.split(",") if bit.strip()]
+            kept.extend(bits[:2])
+        else:
+            kept.append(part)
+        if len(kept) >= limit:
+            break
+    return ", ".join(kept)[:90]
+
+
+def study_gloss(entry: dict) -> str:
+    full = entry.get("f") or ""
+    short = clean_gloss(entry.get("g") or "")
+    senses = []
+    for match in POS_MARK.finditer(full):
+        start = match.end()
+        nxt = POS_MARK.search(full, start)
+        chunk = clip_sense(full[start : nxt.start() if nxt else len(full)], match.group(1))
+        if not chunk or not usable_gloss(chunk):
+            continue
+        senses.append(f"{match.group(1)}. {chunk}")
+    if not senses:
+        return short
+    out = ""
+    for sense in senses:
+        piece = sense if not out else "; " + sense
+        if len(out) + len(piece) > 220:
+            break
+        if out and len(out) + len(piece) > 180 and sense.startswith("czas."):
+            break
+        out += piece
+    return out or short
+
+
 def keep_phrase(key: str, entry: dict) -> bool:
     if " " not in key:
         return False
@@ -206,7 +262,7 @@ def main() -> None:
         for bucket in ("words", "phrases"):
             cleaned = {}
             for key, entry in pair.get(bucket, {}).items():
-                gloss = clean_gloss(entry.get("g") or "")
+                gloss = study_gloss(entry)
                 if not usable_gloss(gloss):
                     continue
                 entry = dict(entry)

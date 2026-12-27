@@ -47,8 +47,10 @@ add_executable(folioverb.app
   main.c
   epub.c
   lexicon.c
+  gloss.c
   analyze.c
   study.c
+  profile.c
 )
 
 target_link_libraries(folioverb.app

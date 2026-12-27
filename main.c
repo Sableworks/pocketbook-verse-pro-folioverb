@@ -2,6 +2,7 @@
 #include "analyze.h"
 #include "epub.h"
 #include "lexicon.h"
+#include "profile.h"
 #include "sable_mark.h"
 #include "sample_books.h"
 #include "study.h"
@@ -41,7 +42,8 @@ enum {
   SCR_PACKS,
   SCR_CARD,
   SCR_QUIZ,
-  SCR_DONE
+  SCR_DONE,
+  SCR_PROFILE
 };
 
 typedef struct {
@@ -73,8 +75,15 @@ static struct {
   char book_path[768];
   unsigned long long book_hash;
   PrefMix mix;
+  LearnerProfile profile;
   int pref_step;
   int pref_done;
+  int profile_page;
+  int mini_phase;
+  int mini_pick;
+  int mini_ready;
+  int mini_order[4];
+  int seq_used[6];
   BrowseItem *items;
   int item_count;
   int item_scroll;
@@ -82,14 +91,29 @@ static struct {
   int known_page;
   int batch;
   int slot;
+  int intro;
   int showing_card;
   Exercise exercise;
+  Exercise queue[28];
+  int queue_n;
+  int queue_pos;
   int answered;
   int chosen;
   int last_ok;
   int retry_pass;
   int session_right;
   int session_wrong;
+  int match_left;
+  int match_done[4];
+  int match_miss;
+  int match_bad[4];
+  int grid_ready;
+  int seq_ready;
+  int seq_next;
+  int order_next;
+  int order_used[6];
+  char order_built[160];
+  char order_expect[160];
   char last_book[768];
   ifont *font_ui;
   ifont *font_ui_b;
@@ -176,8 +200,37 @@ static void draw_button(int x, int y, int w, int h, const char *label, int selec
   DrawTextRect(x + 8, y, w - 16, h, label, ALIGN_CENTER | VALIGN_MIDDLE);
 }
 
+static void draw_nav_button(int x, int y, int w, int h, const char *label, int enabled) {
+  FillArea(x, y, w, h, WHITE);
+  DrawRect(x, y, w, h, enabled ? BLACK : DGRAY);
+  if (enabled) DrawRect(x + 1, y + 1, w - 2, h - 2, BLACK);
+  SetFont(g.font_ui, enabled ? BLACK : DGRAY);
+  DrawTextRect(x + 8, y, w - 16, h, label, ALIGN_CENTER | VALIGN_MIDDLE);
+}
+
 static int hit_button(int x, int y, int bx, int by, int bw, int bh) {
   return x >= bx && x < bx + bw && y >= by && y < by + bh;
+}
+
+static void fit_label(char *label, int width) {
+  int n;
+  if (!label || !g.font_ui) return;
+  SetFont(g.font_ui, BLACK);
+  n = (int)strlen(label);
+  while (n > 4 && StringWidth(label) > width) {
+    n--;
+    while (n > 0 && ((unsigned char)label[n] & 0xC0) == 0x80) n--;
+    label[n] = '\0';
+  }
+  if (n > 3 && StringWidth(label) > width - 18) {
+    while (n > 3 && ((unsigned char)label[n] & 0xC0) == 0x80) n--;
+    if (n > 3) {
+      label[n - 3] = '.';
+      label[n - 2] = '.';
+      label[n - 1] = '.';
+      label[n] = '\0';
+    }
+  }
 }
 
 static void find_data_dir(void) {
@@ -211,8 +264,11 @@ static void save_prefs(void) {
   if (!f) return;
   char buf[1200];
   int n = snprintf(buf, sizeof(buf),
-                   "lang=%s\nlevel=%s\npref=%d\nmeaning=%d\ncloze=%d\nphrase=%d\nreverse=%d\nbook=%s\n",
-                   g.lang, g.level, g.pref_done, g.mix.meaning, g.mix.cloze, g.mix.phrase, g.mix.reverse,
+                   "lang=%s\nlevel=%s\npref=%d\nprofile=%d\nprimary=%d\nsecondary=%d\n"
+                   "s0=%d\ns1=%d\ns2=%d\ns3=%d\ns4=%d\ns5=%d\ns6=%d\ns7=%d\nbook=%s\n",
+                   g.lang, g.level, g.pref_done, g.profile.done, g.profile.primary, g.profile.secondary,
+                   g.profile.score[0], g.profile.score[1], g.profile.score[2], g.profile.score[3],
+                   g.profile.score[4], g.profile.score[5], g.profile.score[6], g.profile.score[7],
                    g.last_book);
   if (n > 0) {
     if (iv) iv_fwrite(buf, 1, n, f);
@@ -223,6 +279,7 @@ static void save_prefs(void) {
 
 static void load_prefs(void) {
   pref_default(&g.mix);
+  profile_reset(&g.profile);
   FILE *f = iv_fopen(PREFS_PATH, "r");
   int iv = 1;
   if (!f) {
@@ -239,16 +296,25 @@ static void load_prefs(void) {
       safe_copy(g.level, sizeof(g.level), line + 6);
       g.level[strcspn(g.level, "\r\n")] = '\0';
     } else if (strncmp(line, "pref=", 5) == 0) g.pref_done = atoi(line + 5);
-    else if (strncmp(line, "meaning=", 8) == 0) g.mix.meaning = atoi(line + 8);
-    else if (strncmp(line, "cloze=", 6) == 0) g.mix.cloze = atoi(line + 6);
-    else if (strncmp(line, "phrase=", 7) == 0) g.mix.phrase = atoi(line + 7);
-    else if (strncmp(line, "reverse=", 8) == 0) g.mix.reverse = atoi(line + 8);
+    else if (strncmp(line, "profile=", 8) == 0) g.profile.done = atoi(line + 8);
+    else if (strncmp(line, "primary=", 8) == 0) g.profile.primary = atoi(line + 8);
+    else if (strncmp(line, "secondary=", 10) == 0) g.profile.secondary = atoi(line + 10);
+    else if (strncmp(line, "s0=", 3) == 0) g.profile.score[0] = atoi(line + 3);
+    else if (strncmp(line, "s1=", 3) == 0) g.profile.score[1] = atoi(line + 3);
+    else if (strncmp(line, "s2=", 3) == 0) g.profile.score[2] = atoi(line + 3);
+    else if (strncmp(line, "s3=", 3) == 0) g.profile.score[3] = atoi(line + 3);
+    else if (strncmp(line, "s4=", 3) == 0) g.profile.score[4] = atoi(line + 3);
+    else if (strncmp(line, "s5=", 3) == 0) g.profile.score[5] = atoi(line + 3);
+    else if (strncmp(line, "s6=", 3) == 0) g.profile.score[6] = atoi(line + 3);
+    else if (strncmp(line, "s7=", 3) == 0) g.profile.score[7] = atoi(line + 3);
     else if (strncmp(line, "book=", 5) == 0) {
       safe_copy(g.last_book, sizeof(g.last_book), line + 5);
       g.last_book[strcspn(g.last_book, "\r\n")] = '\0';
     }
   }
   close_file(f, iv);
+  if (g.profile.done) pref_from_profile(&g.mix, &g.profile);
+  else pref_default(&g.mix);
 }
 
 static int ensure_lexicon(void) {
@@ -273,12 +339,23 @@ static int ensure_lexicon(void) {
   }
   g.lex_ready = 1;
   safe_copy(g.lex_lang, sizeof(g.lex_lang), g.lang);
+  lexicon_free_levels();
+  {
+    char levels[640];
+    snprintf(levels, sizeof(levels), "%s/%s-cefr.tsv", g.data_dir, strcmp(g.lang, "de") == 0 ? "de" : "en");
+    size_t level_sz = 0;
+    unsigned char *level_buf = read_all(levels, &level_sz);
+    if (level_buf) {
+      lexicon_load_levels_mem((const char *)level_buf, level_sz);
+      free(level_buf);
+    }
+  }
   return 1;
 }
 
 static void cache_path(char *out, int cap) {
   mkdir(CACHE_DIR, 0755);
-  snprintf(out, (size_t)cap, "%s/%llx-%s-%s.svp", CACHE_DIR, g.book_hash, g.lang, g.level);
+  snprintf(out, (size_t)cap, "%s/%llx-%s-%s-v6.svp", CACHE_DIR, g.book_hash, g.lang, g.level);
 }
 
 static void persist_pack(void) {
@@ -435,7 +512,7 @@ static void draw_start(void) {
   draw_header(APP_NAME);
   SetFont(g.font_ui, BLACK);
   DrawTextRect(MARGIN, top + 100, g.sw - 2 * MARGIN, 70,
-               "Wybierz język książki i poziom. Potem wrzucisz EPUB i przećwiczysz słownictwo.",
+               "Wybierz język książki i poziom. Potem krótka ankieta pomoże dobrać ćwiczenia.",
                ALIGN_LEFT);
   SetFont(g.font_small, DGRAY);
   DrawString(MARGIN, top + 190, "Język książki");
@@ -458,23 +535,114 @@ static void draw_start(void) {
   FullUpdate();
 }
 
-static const char *PREF_Q[] = {
-  "Wolisz najpierw zobaczyć polskie znaczenie?",
-  "Wolisz lukę w zdaniu z książki?",
-  "Wolisz ćwiczyć całe wyrażenia?",
-  "Wolisz iść od polskiego do języka książki?"
-};
-
 static void draw_pref(void) {
   int top = ui_top();
   ClearScreen();
   FillArea(0, 0, g.sw, g.sh, WHITE);
-  draw_header("Jak wolisz ćwiczyć?");
+  if (g.pref_step <= 0) {
+    draw_header("Profil nauki");
+    SetFont(g.font_ui, BLACK);
+    DrawTextRect(MARGIN, top + 110, g.sw - 2 * MARGIN, 160, profile_intro(), ALIGN_LEFT);
+    draw_button(MARGIN, top + 300, g.sw - 2 * MARGIN, 68, "Zaczynam", 1);
+    draw_button(MARGIN, top + 384, g.sw - 2 * MARGIN, 68, "Pomiń na razie", 0);
+    FullUpdate();
+    return;
+  }
+  if (g.pref_step <= 8) {
+    char title[40];
+    snprintf(title, sizeof(title), "Pytanie %d z 8", g.pref_step);
+    draw_header(title);
+    SetFont(g.font_ui, BLACK);
+    DrawTextRect(MARGIN, top + 100, g.sw - 2 * MARGIN, 90, profile_question(g.pref_step - 1), ALIGN_LEFT);
+    for (int i = 0; i < 4; i++) {
+      draw_button(MARGIN, top + 210 + i * 78, g.sw - 2 * MARGIN, 68, profile_choice(g.pref_step - 1, i), 0);
+    }
+    FullUpdate();
+    return;
+  }
+  if (g.pref_step == 9) {
+    draw_header("Zadanie 1 z 3");
+    SetFont(g.font_ui, BLACK);
+    DrawTextRect(MARGIN, top + 110, g.sw - 2 * MARGIN, 70, "Które słowo nie pasuje do pozostałych?", ALIGN_LEFT);
+    const char *opts[] = { "jabłko", "gruszka", "śliwka", "krzesło" };
+    for (int i = 0; i < 4; i++) draw_button(MARGIN, top + 200 + i * 78, g.sw - 2 * MARGIN, 68, opts[i], 0);
+    FullUpdate();
+    return;
+  }
+  if (g.pref_step == 10) {
+    draw_header("Zadanie 2 z 3");
+    SetFont(g.font_ui, BLACK);
+    if (!g.mini_phase) {
+      DrawTextRect(MARGIN, top + 100, g.sw - 2 * MARGIN, 50, "Zapamiętaj układ słów.", ALIGN_LEFT);
+      int half = (g.sw - 2 * MARGIN - 12) / 2;
+      draw_button(MARGIN, top + 170, half, 80, "mapa", 0);
+      draw_button(MARGIN + half + 12, top + 170, half, 80, "most", 0);
+      draw_button(MARGIN, top + 266, half, 80, "lampa", 0);
+      draw_button(MARGIN + half + 12, top + 266, half, 80, "klucz", 0);
+      draw_button(MARGIN, top + 380, g.sw - 2 * MARGIN, 64, "Zapamiętałem", 1);
+    } else {
+      DrawTextRect(MARGIN, top + 110, g.sw - 2 * MARGIN, 60, "Które słowo było na dole po prawej?", ALIGN_LEFT);
+      const char *opts[] = { "mapa", "most", "lampa", "klucz" };
+      for (int i = 0; i < 4; i++) draw_button(MARGIN, top + 190 + i * 78, g.sw - 2 * MARGIN, 68, opts[i], 0);
+    }
+    FullUpdate();
+    return;
+  }
+  draw_header("Zadanie 3 z 3");
   SetFont(g.font_ui, BLACK);
-  DrawTextRect(MARGIN, top + 110, g.sw - 2 * MARGIN, 80, PREF_Q[g.pref_step], ALIGN_LEFT);
-  draw_button(MARGIN, top + 230, g.sw - 2 * MARGIN, 68, "Tak, częściej", 0);
-  draw_button(MARGIN, top + 314, g.sw - 2 * MARGIN, 68, "Raczej nie", 0);
-  draw_button(MARGIN, top + 420, g.sw - 2 * MARGIN, 68, "Pomiń test", 0);
+  if (!g.mini_phase) {
+    DrawTextRect(MARGIN, top + 110, g.sw - 2 * MARGIN, 80, "Zapamiętaj kolejność: rzeka, kamień, ścieżka.", ALIGN_LEFT);
+    draw_button(MARGIN, top + 230, g.sw - 2 * MARGIN, 68, "Zapamiętałem", 1);
+  } else {
+    DrawTextRect(MARGIN, top + 100, g.sw - 2 * MARGIN, 50, "Tapnij słowa w tej samej kolejności.", ALIGN_LEFT);
+    const char *opts[] = { "ścieżka", "rzeka", "kamień" };
+    for (int i = 0; i < 3; i++) {
+      int used = (g.mini_pick >> i) & 1;
+      draw_button(MARGIN, top + 170 + i * 78, g.sw - 2 * MARGIN, 68, opts[i], used);
+    }
+  }
+  FullUpdate();
+}
+
+static void draw_profile(void) {
+  int top = ui_top();
+  ClearScreen();
+  FillArea(0, 0, g.sw, g.sh, WHITE);
+  draw_header("Twój profil nauki");
+  SetFont(g.font_ui, BLACK);
+  if (!g.profile.done) {
+    DrawTextRect(MARGIN, top + 110, g.sw - 2 * MARGIN, 80, "Profil jeszcze nie jest uzupełniony.", ALIGN_LEFT);
+    draw_button(MARGIN, top + 220, g.sw - 2 * MARGIN, 68, "Wypełnij ankietę", 1);
+    draw_back();
+    FullUpdate();
+    return;
+  }
+  char page[24];
+  snprintf(page, sizeof(page), "Strona %d z 3", g.profile_page + 1);
+  SetFont(g.font_small, DGRAY);
+  DrawString(MARGIN, top + 88, page);
+  SetFont(g.font_ui, BLACK);
+  if (g.profile_page <= 0) {
+    DrawTextRect(MARGIN, top + 120, g.sw - 2 * MARGIN, 120, profile_disclaimer(), ALIGN_LEFT);
+    char line[160];
+    snprintf(line, sizeof(line), "Sugestia główna: %s", profile_name(g.profile.primary));
+    DrawTextRect(MARGIN, top + 260, g.sw - 2 * MARGIN, 40, line, ALIGN_LEFT);
+    snprintf(line, sizeof(line), "Druga mocna strona: %s", profile_name(g.profile.secondary));
+    DrawTextRect(MARGIN, top + 310, g.sw - 2 * MARGIN, 40, line, ALIGN_LEFT);
+    DrawTextRect(MARGIN, top + 370, g.sw - 2 * MARGIN, 240, profile_blurb(g.profile.primary), ALIGN_LEFT);
+  } else if (g.profile_page == 1) {
+    SetFont(g.font_ui, BLACK);
+    DrawTextRect(MARGIN, top + 120, g.sw - 2 * MARGIN, 200, profile_learn(g.profile.primary), ALIGN_LEFT);
+    DrawTextRect(MARGIN, top + 340, g.sw - 2 * MARGIN, 220, profile_learn(g.profile.secondary), ALIGN_LEFT);
+  } else {
+    SetFont(g.font_ui, BLACK);
+    DrawTextRect(MARGIN, top + 120, g.sw - 2 * MARGIN, 220, profile_tips(g.profile.primary), ALIGN_LEFT);
+    DrawTextRect(MARGIN, top + 360, g.sw - 2 * MARGIN, 240, profile_tips(g.profile.secondary), ALIGN_LEFT);
+  }
+  int half = (g.sw - 2 * MARGIN - 12) / 2;
+  draw_button(MARGIN, g.sh - FOOT_H - 140, half, 56, "Poprzednia", g.profile_page > 0);
+  draw_button(MARGIN + half + 12, g.sh - FOOT_H - 140, half, 56, "Następna", g.profile_page < 2);
+  draw_back();
   FullUpdate();
 }
 
@@ -500,7 +668,9 @@ static void draw_home(void) {
   }
   draw_button(MARGIN, y, g.sw - 2 * MARGIN, 68, "Zmień język lub poziom", 0);
   y += 84;
-  draw_button(MARGIN, y, g.sw - 2 * MARGIN, 68, "Powtórz test ćwiczeń", 0);
+  draw_button(MARGIN, y, g.sw - 2 * MARGIN, 68, "Profil nauki", 0);
+  y += 84;
+  draw_button(MARGIN, y, g.sw - 2 * MARGIN, 68, "Powtórz ankietę", 0);
   if (g.status[0]) {
     SetFont(g.font_small, DGRAY);
     DrawTextRect(MARGIN, g.sh - FOOT_H - 70, g.sw - 2 * MARGIN, 56, g.status, ALIGN_LEFT);
@@ -563,6 +733,7 @@ static void draw_known(void) {
     snprintf(label, sizeof(label), "%s%s  —  %s",
              g.pack.items[idx].known ? "[znam] " : "",
              g.pack.items[idx].lemma, g.pack.items[idx].gloss);
+    fit_label(label, g.sw - 2 * MARGIN - 24);
     draw_button(MARGIN, y, g.sw - 2 * MARGIN, 52, label, g.pack.items[idx].known);
     y += 58;
   }
@@ -620,8 +791,12 @@ static void draw_card(void) {
   DrawTextRect(MARGIN, top + 190, g.sw - 2 * MARGIN, 70, item->gloss, ALIGN_LEFT);
   SetFont(g.font_small, DGRAY);
   DrawTextRect(MARGIN, top + 280, g.sw - 2 * MARGIN, 180, item->sentence, ALIGN_LEFT);
+  char prog[80];
+  snprintf(prog, sizeof(prog), "Zapoznanie %d", g.slot + 1);
+  SetFont(g.font_small, DGRAY);
+  DrawString(MARGIN, top + 88, prog);
   draw_button(MARGIN, g.sh - FOOT_H - 220, g.sw - 2 * MARGIN, 60, "Już znam", 0);
-  draw_button(MARGIN, g.sh - FOOT_H - 148, g.sw - 2 * MARGIN, 60, "Ćwicz", 1);
+  draw_button(MARGIN, g.sh - FOOT_H - 148, g.sw - 2 * MARGIN, 60, "Dalej", 1);
   draw_back();
   FullUpdate();
 }
@@ -630,22 +805,81 @@ static void draw_quiz(void) {
   int top = ui_top();
   ClearScreen();
   FillArea(0, 0, g.sw, g.sh, WHITE);
-  draw_header("Ćwiczenie");
+  char qtitle[40];
+  snprintf(qtitle, sizeof(qtitle), "%s %d z %d", g.retry_pass ? "Powtórka" : "Ćwiczenie", g.queue_pos + 1, g.queue_n);
+  draw_header(qtitle);
   SetFont(g.font_ui, BLACK);
-  DrawTextRect(MARGIN, top + 100, g.sw - 2 * MARGIN, 150, g.exercise.prompt, ALIGN_LEFT);
-  if (g.exercise.hint[0] && g.exercise.kind != EX_CLOZE && g.exercise.kind != EX_PHRASE) {
+  if (g.exercise.kind == EX_MATCH) {
+    DrawTextRect(MARGIN, top + 96, g.sw - 2 * MARGIN, 50, g.exercise.prompt, ALIGN_LEFT);
     SetFont(g.font_small, DGRAY);
-    DrawTextRect(MARGIN, top + 250, g.sw - 2 * MARGIN, 120, g.exercise.hint, ALIGN_LEFT);
-  }
-  int y = top + 390;
-  for (int i = 0; i < 4; i++) {
-    int selected = g.answered && (i == g.exercise.correct || (!g.last_ok && i == g.chosen));
-    draw_button(MARGIN, y, g.sw - 2 * MARGIN, 58, g.exercise.choice[i], selected);
-    y += 66;
+    DrawTextRect(MARGIN, top + 146, g.sw - 2 * MARGIN, 40, g.exercise.hint, ALIGN_LEFT);
+    int half = (g.sw - 2 * MARGIN - 12) / 2;
+    for (int i = 0; i < g.exercise.pair_count; i++) {
+      int right_done = 0;
+      for (int p = 0; p < g.exercise.pair_count; p++) {
+        if (g.match_done[p] && g.exercise.right_of[p] == i) right_done = 1;
+      }
+      draw_button(MARGIN, top + 200 + i * 70, half, 60, g.exercise.left[i], g.match_left == i || g.match_done[i]);
+      draw_button(MARGIN + half + 12, top + 200 + i * 70, half, 60, g.exercise.right[i], right_done);
+    }
+    if (g.match_miss && !g.answered) {
+      SetFont(g.font_small, DGRAY);
+      DrawString(MARGIN, top + 200 + g.exercise.pair_count * 70 + 8, "Ta para nie pasuje. Spróbuj jeszcze raz.");
+    }
+  } else if (g.exercise.kind == EX_GRID && !g.grid_ready) {
+    DrawTextRect(MARGIN, top + 100, g.sw - 2 * MARGIN, 50, "Zapamiętaj układ słów.", ALIGN_LEFT);
+    int half = (g.sw - 2 * MARGIN - 12) / 2;
+    draw_button(MARGIN, top + 170, half, 80, g.exercise.left[0], 0);
+    draw_button(MARGIN + half + 12, top + 170, half, 80, g.exercise.left[1], 0);
+    draw_button(MARGIN, top + 266, half, 80, g.exercise.left[2], 0);
+    draw_button(MARGIN + half + 12, top + 266, half, 80, g.exercise.left[3], 0);
+    draw_button(MARGIN, top + 380, g.sw - 2 * MARGIN, 64, "Zapamiętałem", 1);
+  } else if (g.exercise.kind == EX_SEQUENCE && !g.seq_ready) {
+    DrawTextRect(MARGIN, top + 100, g.sw - 2 * MARGIN, 50, g.exercise.prompt, ALIGN_LEFT);
+    for (int i = 0; i < g.exercise.token_count; i++) {
+      draw_button(MARGIN, top + 170 + i * 70, g.sw - 2 * MARGIN, 60, g.exercise.token[i], 0);
+    }
+    draw_button(MARGIN, top + 170 + g.exercise.token_count * 70 + 16, g.sw - 2 * MARGIN, 64, "Zapamiętałem", 1);
+  } else if (g.exercise.kind == EX_SEQUENCE) {
+    DrawTextRect(MARGIN, top + 100, g.sw - 2 * MARGIN, 50, "Tapnij słowa w zapamiętanej kolejności.", ALIGN_LEFT);
+    for (int i = 0; i < g.exercise.token_count; i++) {
+      int idx = g.exercise.token_order[i];
+      draw_button(MARGIN, top + 170 + i * 70, g.sw - 2 * MARGIN, 60, g.exercise.token[idx], idx < g.seq_next);
+    }
+  } else if (g.exercise.kind == EX_ORDER) {
+    DrawTextRect(MARGIN, top + 96, g.sw - 2 * MARGIN, 50, g.exercise.prompt, ALIGN_LEFT);
+    SetFont(g.font_small, DGRAY);
+    DrawTextRect(MARGIN, top + 150, g.sw - 2 * MARGIN, 50, g.exercise.hint, ALIGN_LEFT);
+    SetFont(g.font_ui, BLACK);
+    DrawTextRect(MARGIN, top + 210, g.sw - 2 * MARGIN, 50, g.order_built[0] ? g.order_built : "…", ALIGN_LEFT);
+    for (int i = 0; i < g.exercise.token_count; i++) {
+      int idx = g.exercise.token_order[i];
+      draw_button(MARGIN, top + 280 + i * 64, g.sw - 2 * MARGIN, 56, g.exercise.token[idx], g.order_used[idx]);
+    }
+  } else {
+    DrawTextRect(MARGIN, top + 100, g.sw - 2 * MARGIN, 150, g.exercise.prompt, ALIGN_LEFT);
+    if (g.exercise.hint[0]) {
+      SetFont(g.font_small, DGRAY);
+      DrawTextRect(MARGIN, top + 250, g.sw - 2 * MARGIN, 120, g.exercise.hint, ALIGN_LEFT);
+    }
+    int y = top + 390;
+    for (int i = 0; i < 4; i++) {
+      int selected = g.answered && (i == g.exercise.correct || (!g.last_ok && i == g.chosen));
+      draw_button(MARGIN, y, g.sw - 2 * MARGIN, 58, g.exercise.choice[i], selected);
+      y += 66;
+    }
   }
   if (g.answered) {
     SetFont(g.font_ui, BLACK);
-    DrawString(MARGIN, top + 680, g.last_ok ? "Dobrze. Tapnij, aby iść dalej." : "Jeszcze raz później. Tapnij, aby iść dalej.");
+    if (!g.last_ok && g.exercise.kind == EX_ORDER && g.order_expect[0]) {
+      char line[220];
+      snprintf(line, sizeof(line), "Poprawnie: %s", g.order_expect);
+      DrawString(MARGIN, g.sh - FOOT_H - 190, line);
+    }
+    DrawString(MARGIN, g.sh - FOOT_H - 150,
+               g.last_ok ? "Dobrze. Tapnij, aby iść dalej."
+                         : (g.exercise.kind == EX_MATCH ? "Część par wymaga powtórki. Tapnij, aby iść dalej."
+                                                        : "Jeszcze raz później. Tapnij, aby iść dalej."));
   }
   draw_back();
   FullUpdate();
@@ -657,11 +891,17 @@ static void draw_done(void) {
   FillArea(0, 0, g.sw, g.sh, WHITE);
   draw_header("Paczka skończona");
   char line[160];
-  snprintf(line, sizeof(line), "Dobrze: %d    Do powtórki: %d", g.session_right, g.session_wrong);
+  snprintf(line, sizeof(line), "Dobrze: %d    Błędy: %d", g.session_right, g.session_wrong);
   SetFont(g.font_ui, BLACK);
   DrawTextRect(MARGIN, top + 120, g.sw - 2 * MARGIN, 60, line, ALIGN_LEFT);
   draw_button(MARGIN, top + 220, g.sw - 2 * MARGIN, 68, "Wróć do paczek", 1);
-  draw_button(MARGIN, top + 304, g.sw - 2 * MARGIN, 68, "Powtórz tę paczkę", 0);
+  {
+    int ids[16];
+    int n = study_batch_ids(&g.pack, g.batch, ids, 16);
+    int retry = 0;
+    for (int i = 0; i < n; i++) if (g.pack.items[ids[i]].retry) retry = 1;
+    draw_button(MARGIN, top + 304, g.sw - 2 * MARGIN, 68, retry ? "Powtórz błędne" : "Powtórz tę paczkę", 0);
+  }
   FullUpdate();
 }
 
@@ -677,45 +917,138 @@ static void draw_current(void) {
   else if (g.screen == SCR_CARD) draw_card();
   else if (g.screen == SCR_QUIZ) draw_quiz();
   else if (g.screen == SCR_DONE) draw_done();
+  else if (g.screen == SCR_PROFILE) draw_profile();
 }
 
 static void start_card(void) {
   g.showing_card = 1;
   g.answered = 0;
+  g.intro = 1;
   g.screen = SCR_CARD;
 }
 
-static void start_quiz(void) {
-  int idx = study_item_at_batch(&g.pack, g.batch, g.slot);
-  if (idx < 0) {
+static void reset_quiz_state(void) {
+  g.answered = 0;
+  g.chosen = -1;
+  g.match_left = -1;
+  g.match_miss = 0;
+  g.grid_ready = 0;
+  g.seq_ready = 0;
+  g.seq_next = 0;
+  g.order_next = 0;
+  g.order_built[0] = '\0';
+  memset(g.match_done, 0, sizeof(g.match_done));
+  memset(g.match_bad, 0, sizeof(g.match_bad));
+  memset(g.order_used, 0, sizeof(g.order_used));
+  g.order_expect[0] = '\0';
+}
+
+static void show_queue_item(void) {
+  if (g.queue_pos < 0 || g.queue_pos >= g.queue_n) {
     g.screen = SCR_DONE;
     persist_pack();
     return;
   }
-  study_make_exercise(&g.pack, idx, &g.mix, (unsigned)(g.book_hash + idx * 17 + g.slot), &g.exercise);
-  g.answered = 0;
-  g.chosen = -1;
+  g.exercise = g.queue[g.queue_pos];
+  reset_quiz_state();
+  g.intro = 0;
   g.screen = SCR_QUIZ;
 }
 
-static void advance_slot(void) {
-  int next = -1;
-  if (!g.retry_pass) {
-    next = study_next_in_batch(&g.pack, g.batch, g.slot);
-    if (next < 0) {
-      next = study_retry_slot(&g.pack, g.batch, -1);
-      if (next >= 0) g.retry_pass = 1;
-    }
-  } else {
-    next = study_retry_slot(&g.pack, g.batch, g.slot);
+static void shuffle_queue(unsigned seed) {
+  for (int i = g.queue_n - 1; i > 0; i--) {
+    seed = seed * 1664525u + 1013904223u;
+    int j = (int)(seed % (unsigned)(i + 1));
+    Exercise tmp = g.queue[i];
+    g.queue[i] = g.queue[j];
+    g.queue[j] = tmp;
   }
-  if (next < 0) {
+}
+
+static void build_queue(int retry_only) {
+  int ids[16];
+  int n = study_batch_ids(&g.pack, g.batch, ids, 16);
+  g.queue_n = 0;
+  unsigned seed = (unsigned)(g.book_hash + (unsigned)g.batch * 31u + (retry_only ? 91u : 7u));
+  for (int i = 0; i < n && g.queue_n < 28; i++) {
+    if (retry_only && !g.pack.items[ids[i]].retry) continue;
+    study_make_exercise(&g.pack, ids[i], &g.mix, seed + (unsigned)ids[i] * 17u, &g.queue[g.queue_n++]);
+  }
+  if (!retry_only && n >= 4 && g.queue_n < 28) {
+    study_make_match(&g.pack, ids, n > 4 ? 4 : n, seed + 3u, &g.queue[g.queue_n++]);
+  }
+  if (!retry_only && n >= 4 && g.queue_n < 28) {
+    study_make_grid(&g.pack, ids, 4, seed + 5u, &g.queue[g.queue_n++]);
+  }
+  if (!retry_only && n >= 3 && g.queue_n < 28) {
+    study_make_sequence(&g.pack, ids, n > 4 ? 4 : n, seed + 9u, &g.queue[g.queue_n++]);
+  }
+  if (!retry_only && n >= 2 && g.queue_n < 28) {
+    int rhythm_at = ids[(int)(seed % (unsigned)n)];
+    study_make_kind(&g.pack, rhythm_at, EX_RHYTHM, seed + 11u, &g.queue[g.queue_n++]);
+  }
+  if (!retry_only) {
+    for (int i = 0; i < n && g.queue_n < 28; i++) {
+      if (!g.pack.items[ids[i]].phrase) continue;
+      study_make_kind(&g.pack, ids[i], EX_ORDER, seed + 15u + (unsigned)i, &g.queue[g.queue_n++]);
+      break;
+    }
+  }
+  shuffle_queue(seed + 13u);
+  g.queue_pos = 0;
+}
+
+static void start_quiz_round(void) {
+  g.intro = 0;
+  build_queue(0);
+  if (g.queue_n <= 0) {
     g.screen = SCR_DONE;
     persist_pack();
     return;
   }
-  g.slot = next;
-  start_card();
+  show_queue_item();
+}
+
+static void advance_slot(void) {
+  if (g.intro) {
+    int next = study_next_in_batch(&g.pack, g.batch, g.slot);
+    if (next < 0) {
+      start_quiz_round();
+      return;
+    }
+    g.slot = next;
+    start_card();
+    return;
+  }
+  g.queue_pos++;
+  if (g.queue_pos < g.queue_n) {
+    show_queue_item();
+    return;
+  }
+  g.screen = SCR_DONE;
+  persist_pack();
+}
+
+static void mark_result(int idx, int ok) {
+  if (idx < 0 || idx >= g.pack.count) return;
+  if (ok) {
+    g.pack.items[idx].right++;
+    g.pack.items[idx].retry = 0;
+    g.session_right++;
+  } else {
+    g.pack.items[idx].wrong++;
+    g.pack.items[idx].retry = 1;
+    g.session_wrong++;
+  }
+}
+
+static void finish_profile(void) {
+  profile_finish(&g.profile);
+  g.pref_done = 1;
+  pref_from_profile(&g.mix, &g.profile);
+  save_prefs();
+  g.profile_page = 0;
+  g.screen = SCR_PROFILE;
 }
 
 static int open_book_path(const char *path) {
@@ -819,22 +1152,88 @@ static void handle_tap(int x, int y) {
     return;
   }
   if (g.screen == SCR_PREF) {
-    int *weights[] = { &g.mix.meaning, &g.mix.cloze, &g.mix.phrase, &g.mix.reverse };
-    if (hit_button(x, y, MARGIN, top + 230, g.sw - 2 * MARGIN, 68)) {
-      *weights[g.pref_step] += 2;
-      g.pref_step++;
-    } else if (hit_button(x, y, MARGIN, top + 314, g.sw - 2 * MARGIN, 68)) {
-      g.pref_step++;
-    } else if (hit_button(x, y, MARGIN, top + 420, g.sw - 2 * MARGIN, 68)) {
-      pref_default(&g.mix);
-      g.pref_done = 1;
-      g.screen = SCR_HOME;
+    if (g.pref_step <= 0) {
+      if (hit_button(x, y, MARGIN, top + 300, g.sw - 2 * MARGIN, 68)) {
+        profile_reset(&g.profile);
+        g.pref_step = 1;
+        g.mini_phase = 0;
+        g.mini_pick = 0;
+      } else if (hit_button(x, y, MARGIN, top + 384, g.sw - 2 * MARGIN, 68)) {
+        profile_reset(&g.profile);
+        pref_default(&g.mix);
+        g.pref_done = 1;
+        g.profile.done = 0;
+        g.screen = SCR_HOME;
+        save_prefs();
+      }
+    } else if (g.pref_step <= 8) {
+      for (int i = 0; i < 4; i++) {
+        if (hit_button(x, y, MARGIN, top + 210 + i * 78, g.sw - 2 * MARGIN, 68)) {
+          profile_apply_choice(&g.profile, g.pref_step - 1, i);
+          g.pref_step++;
+          break;
+        }
+      }
+    } else if (g.pref_step == 9) {
+      for (int i = 0; i < 4; i++) {
+        if (hit_button(x, y, MARGIN, top + 200 + i * 78, g.sw - 2 * MARGIN, 68)) {
+          if (i == 3) profile_add(&g.profile, MI_LOGIC, 4);
+          g.pref_step = 10;
+          g.mini_phase = 0;
+          break;
+        }
+      }
+    } else if (g.pref_step == 10) {
+      if (!g.mini_phase) {
+        if (hit_button(x, y, MARGIN, top + 380, g.sw - 2 * MARGIN, 64)) g.mini_phase = 1;
+      } else {
+        for (int i = 0; i < 4; i++) {
+          if (hit_button(x, y, MARGIN, top + 190 + i * 78, g.sw - 2 * MARGIN, 68)) {
+            if (i == 3) profile_add(&g.profile, MI_SPATIAL, 4);
+            g.pref_step = 11;
+            g.mini_phase = 0;
+            g.mini_pick = 0;
+            break;
+          }
+        }
+      }
+    } else if (g.pref_step == 11) {
+      if (!g.mini_phase) {
+        if (hit_button(x, y, MARGIN, top + 230, g.sw - 2 * MARGIN, 68)) g.mini_phase = 1;
+      } else {
+        const int expect[] = { 1, 2, 0 };
+        for (int i = 0; i < 3; i++) {
+          if (!hit_button(x, y, MARGIN, top + 170 + i * 78, g.sw - 2 * MARGIN, 68)) continue;
+          if ((g.mini_pick >> i) & 1) break;
+          int step = 0;
+          for (int b = 0; b < 3; b++) if ((g.mini_pick >> b) & 1) step++;
+          if (i == expect[step]) {
+            g.mini_pick |= 1 << i;
+            if (step == 2) {
+              profile_add(&g.profile, MI_BODY, 4);
+              profile_add(&g.profile, MI_MUSIC, 1);
+              finish_profile();
+            }
+          } else {
+            finish_profile();
+          }
+          break;
+        }
+      }
     }
-    if (g.pref_step >= 4) {
-      g.pref_done = 1;
-      g.screen = SCR_HOME;
+    draw_current();
+    return;
+  }
+  if (g.screen == SCR_PROFILE) {
+    if (!g.profile.done && hit_button(x, y, MARGIN, top + 220, g.sw - 2 * MARGIN, 68)) {
+      g.pref_step = 0;
+      g.screen = SCR_PREF;
+    } else {
+      int half = (g.sw - 2 * MARGIN - 12) / 2;
+      if (hit_button(x, y, MARGIN, g.sh - FOOT_H - 140, half, 56) && g.profile_page > 0) g.profile_page--;
+      else if (hit_button(x, y, MARGIN + half + 12, g.sh - FOOT_H - 140, half, 56) && g.profile_page < 2) g.profile_page++;
+      else if (hit_button(x, y, MARGIN, g.sh - FOOT_H - 70, g.sw - 2 * MARGIN, 56)) g.screen = SCR_HOME;
     }
-    save_prefs();
     draw_current();
     return;
   }
@@ -857,8 +1256,13 @@ static void handle_tap(int x, int y) {
           if (hit_button(x, y, MARGIN, hy, g.sw - 2 * MARGIN, 68)) {
             g.screen = SCR_START;
           } else if (hit_button(x, y, MARGIN, hy + 84, g.sw - 2 * MARGIN, 68)) {
+            g.profile_page = 0;
+            g.screen = SCR_PROFILE;
+          } else if (hit_button(x, y, MARGIN, hy + 168, g.sw - 2 * MARGIN, 68)) {
             g.pref_step = 0;
-            g.pref_done = 0;
+            g.mini_phase = 0;
+            g.mini_pick = 0;
+            profile_reset(&g.profile);
             g.screen = SCR_PREF;
           }
         }
@@ -965,8 +1369,10 @@ static void handle_tap(int x, int y) {
         g.session_right = 0;
         g.session_wrong = 0;
         g.retry_pass = 0;
+        g.intro = 1;
         study_clear_retry(&g.pack, g.batch);
-        start_card();
+        if (study_item_at_batch(&g.pack, g.batch, 0) < 0) g.screen = SCR_DONE;
+        else start_card();
         draw_current();
         return;
       }
@@ -994,24 +1400,24 @@ static void handle_tap(int x, int y) {
         item->retry = 0;
       }
       persist_pack();
-      if (study_item_at_batch(&g.pack, g.batch, g.slot) < 0) {
-        int next = -1;
-        if (!g.retry_pass) {
-          next = study_retry_slot(&g.pack, g.batch, -1);
-          if (next >= 0) g.retry_pass = 1;
-        }
-        if (next < 0) {
+      if (study_item_at_batch(&g.pack, g.batch, g.slot) >= 0) {
+        start_card();
+      } else {
+        int ids[16];
+        int left = study_batch_ids(&g.pack, g.batch, ids, 16);
+        if (left <= 0) {
           g.screen = SCR_DONE;
           persist_pack();
+        } else if (g.slot > 0 && study_item_at_batch(&g.pack, g.batch, g.slot - 1) >= 0) {
+          advance_slot();
         } else {
-          g.slot = next;
-          start_card();
+          g.slot = 0;
+          if (study_item_at_batch(&g.pack, g.batch, 0) >= 0) start_card();
+          else start_quiz_round();
         }
-      } else {
-        start_card();
       }
     } else if (hit_button(x, y, MARGIN, g.sh - FOOT_H - 148, g.sw - 2 * MARGIN, 60)) {
-      start_quiz();
+      advance_slot();
     } else if (hit_button(x, y, MARGIN, g.sh - FOOT_H - 70, g.sw - 2 * MARGIN, 56)) {
       g.screen = SCR_PACKS;
     }
@@ -1029,22 +1435,113 @@ static void handle_tap(int x, int y) {
       draw_current();
       return;
     }
+    if (g.exercise.kind == EX_MATCH) {
+      int half = (g.sw - 2 * MARGIN - 12) / 2;
+      for (int i = 0; i < g.exercise.pair_count; i++) {
+        if (hit_button(x, y, MARGIN, top + 200 + i * 70, half, 60) && !g.match_done[i]) {
+          g.match_left = i;
+          draw_current();
+          return;
+        }
+        if (hit_button(x, y, MARGIN + half + 12, top + 200 + i * 70, half, 60) && g.match_left >= 0) {
+          int left = g.match_left;
+          int ok = g.exercise.right_of[left] == i;
+          if (ok) {
+            g.match_done[left] = 1;
+            mark_result(g.exercise.item_ids[left], g.match_bad[left] ? 0 : 1);
+          } else {
+            g.match_miss = 1;
+            if (!g.match_bad[left]) {
+              g.match_bad[left] = 1;
+              mark_result(g.exercise.item_ids[left], 0);
+            }
+          }
+          g.match_left = -1;
+          int done = 1;
+          for (int p = 0; p < g.exercise.pair_count; p++) if (!g.match_done[p]) done = 0;
+          if (done) {
+            g.answered = 1;
+            g.last_ok = !g.match_miss;
+          }
+          persist_pack();
+          draw_current();
+          return;
+        }
+      }
+      return;
+    }
+    if (g.exercise.kind == EX_GRID && !g.grid_ready) {
+      if (hit_button(x, y, MARGIN, top + 380, g.sw - 2 * MARGIN, 64)) g.grid_ready = 1;
+      draw_current();
+      return;
+    }
+    if (g.exercise.kind == EX_SEQUENCE && !g.seq_ready) {
+      if (hit_button(x, y, MARGIN, top + 170 + g.exercise.token_count * 70 + 16, g.sw - 2 * MARGIN, 64)) {
+        g.seq_ready = 1;
+      }
+      draw_current();
+      return;
+    }
+    if (g.exercise.kind == EX_SEQUENCE) {
+      for (int i = 0; i < g.exercise.token_count; i++) {
+        if (!hit_button(x, y, MARGIN, top + 170 + i * 70, g.sw - 2 * MARGIN, 60)) continue;
+        int idx = g.exercise.token_order[i];
+        int ok = idx == g.seq_next;
+        if (!ok) {
+          mark_result(g.exercise.item_ids[g.seq_next], 0);
+          g.answered = 1;
+          g.last_ok = 0;
+        } else {
+          g.seq_next++;
+          if (g.seq_next >= g.exercise.token_count) {
+            for (int p = 0; p < g.exercise.token_count; p++) mark_result(g.exercise.item_ids[p], 1);
+            g.answered = 1;
+            g.last_ok = 1;
+          }
+        }
+        persist_pack();
+        draw_current();
+        return;
+      }
+      return;
+    }
+    if (g.exercise.kind == EX_ORDER) {
+      for (int i = 0; i < g.exercise.token_count; i++) {
+        if (!hit_button(x, y, MARGIN, top + 280 + i * 64, g.sw - 2 * MARGIN, 56)) continue;
+        int idx = g.exercise.token_order[i];
+        if (g.order_used[idx]) return;
+        g.order_used[idx] = 1;
+        {
+          size_t used = strlen(g.order_built);
+          if (used && used + 1 < sizeof(g.order_built)) g.order_built[used++] = ' ';
+          snprintf(g.order_built + used, sizeof(g.order_built) - used, "%s", g.exercise.token[idx]);
+        }
+        g.order_next++;
+        if (g.order_next >= g.exercise.token_count) {
+          int ok = 1;
+          g.order_expect[0] = '\0';
+          for (int t = 0; t < g.exercise.token_count; t++) {
+            if (t) strncat(g.order_expect, " ", sizeof(g.order_expect) - strlen(g.order_expect) - 1);
+            strncat(g.order_expect, g.exercise.token[t], sizeof(g.order_expect) - strlen(g.order_expect) - 1);
+          }
+          if (strcmp(g.order_built, g.order_expect) != 0) ok = 0;
+          mark_result(g.exercise.item_index, ok);
+          g.answered = 1;
+          g.last_ok = ok;
+          persist_pack();
+        }
+        draw_current();
+        return;
+      }
+      return;
+    }
     int y0 = top + 390;
     for (int i = 0; i < 4; i++) {
       if (hit_button(x, y, MARGIN, y0, g.sw - 2 * MARGIN, 58)) {
-        int idx = g.exercise.item_index;
         g.answered = 1;
         g.chosen = i;
         g.last_ok = i == g.exercise.correct;
-        if (g.last_ok) {
-          g.pack.items[idx].right++;
-          g.pack.items[idx].retry = 0;
-          g.session_right++;
-        } else {
-          g.pack.items[idx].wrong++;
-          g.pack.items[idx].retry = 1;
-          g.session_wrong++;
-        }
+        mark_result(g.exercise.item_index, g.last_ok);
         persist_pack();
         draw_current();
         return;
@@ -1056,12 +1553,23 @@ static void handle_tap(int x, int y) {
   if (g.screen == SCR_DONE) {
     if (hit_button(x, y, MARGIN, top + 220, g.sw - 2 * MARGIN, 68)) g.screen = SCR_PACKS;
     else if (hit_button(x, y, MARGIN, top + 304, g.sw - 2 * MARGIN, 68)) {
-      g.slot = 0;
+      int ids[16];
+      int n = study_batch_ids(&g.pack, g.batch, ids, 16);
+      int retry = 0;
+      for (int i = 0; i < n; i++) if (g.pack.items[ids[i]].retry) retry = 1;
       g.session_right = 0;
       g.session_wrong = 0;
-      g.retry_pass = 0;
-      study_clear_retry(&g.pack, g.batch);
-      start_card();
+      if (retry) {
+        g.retry_pass = 1;
+        build_queue(1);
+        if (g.queue_n > 0) show_queue_item();
+        else g.screen = SCR_PACKS;
+      } else {
+        g.slot = 0;
+        g.retry_pass = 0;
+        study_clear_retry(&g.pack, g.batch);
+        start_card();
+      }
     }
     draw_current();
   }
@@ -1093,6 +1601,7 @@ int main_handler(int type, int par1, int par2) {
     persist_pack();
     if (g.book_ready) book_free(&g.book);
     if (g.lex_ready) lexicon_free(&g.lex);
+    lexicon_free_levels();
     if (g.pack_ready) study_pack_free(&g.pack);
     free_items();
     return 0;
@@ -1123,6 +1632,7 @@ int main_handler(int type, int par1, int par2) {
       } else if (g.screen == SCR_PACKS || g.screen == SCR_AMOUNT) g.screen = SCR_HOME;
       else if (g.screen == SCR_KNOWN) g.screen = SCR_AMOUNT;
       else if (g.screen == SCR_CARD || g.screen == SCR_QUIZ || g.screen == SCR_DONE) g.screen = SCR_PACKS;
+      else if (g.screen == SCR_PROFILE) g.screen = SCR_HOME;
       else if (g.screen == SCR_START && g.pref_done) g.screen = SCR_HOME;
       else if (g.screen == SCR_HOME || g.screen == SCR_START) CloseApp();
       else g.screen = SCR_HOME;

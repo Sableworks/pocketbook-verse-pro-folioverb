@@ -318,6 +318,11 @@ static const LexEntry *entry_for_lemma(const Lexicon *lex, const char *lemma) {
   return find_entry(lex->words, lex->word_count, low);
 }
 
+const LexEntry *lexicon_word(const Lexicon *lex, const char *key) {
+  if (!lex || !key || !key[0]) return NULL;
+  return find_entry(lex->words, lex->word_count, key);
+}
+
 const LexEntry *lexicon_lookup(const Lexicon *lex, const char *surface, char *lemma_out, int lemma_cap) {
   if (!lex || !surface || !surface[0]) return NULL;
   char low[128], titled[128];
@@ -356,14 +361,171 @@ const LexEntry *lexicon_lookup(const Lexicon *lex, const char *surface, char *le
   return NULL;
 }
 
+typedef struct {
+  char *key;
+  unsigned char rank;
+} LevelTag;
+
+static LevelTag *g_levels;
+static int g_level_count;
+static char *g_level_arena;
+
+static int level_rank_of(const char *level) {
+  if (level && strcmp(level, "B2") == 0) return 4;
+  if (level && strcmp(level, "C1") == 0) return 5;
+  if (level && strcmp(level, "C2") == 0) return 6;
+  return 3;
+}
+
+static int cefr_rank_of(const char *tag) {
+  if (!tag) return 0;
+  if (strcmp(tag, "A1") == 0) return 1;
+  if (strcmp(tag, "A2") == 0) return 2;
+  if (strcmp(tag, "B1") == 0) return 3;
+  if (strcmp(tag, "B2") == 0) return 4;
+  if (strcmp(tag, "C1") == 0) return 5;
+  if (strcmp(tag, "C2") == 0) return 6;
+  return 0;
+}
+
+static int cmp_level_tag(const void *a, const void *b) {
+  return strcmp(((const LevelTag *)a)->key, ((const LevelTag *)b)->key);
+}
+
+void lexicon_free_levels(void) {
+  free(g_levels);
+  free(g_level_arena);
+  g_levels = NULL;
+  g_level_arena = NULL;
+  g_level_count = 0;
+}
+
+int lexicon_load_levels_mem(const char *text, size_t size) {
+  lexicon_free_levels();
+  if (!text || size == 0) return 0;
+  int cap = 1;
+  for (size_t i = 0; i < size; i++) if (text[i] == '\n') cap++;
+  size_t arena_cap = size + 8;
+  g_level_arena = (char *)malloc(arena_cap);
+  g_levels = (LevelTag *)calloc((size_t)cap, sizeof(LevelTag));
+  if (!g_level_arena || !g_levels) {
+    lexicon_free_levels();
+    return 0;
+  }
+  size_t used = 0;
+  size_t pos = 0;
+  while (pos < size && g_level_count < cap) {
+    size_t start = pos;
+    while (pos < size && text[pos] != '\n') pos++;
+    size_t len = pos - start;
+    if (pos < size) pos++;
+    if (len == 0 || text[start] == '#') continue;
+    char line[160];
+    if (len >= sizeof(line)) len = sizeof(line) - 1;
+    memcpy(line, text + start, len);
+    line[len] = '\0';
+    if (line[len - 1] == '\r') line[--len] = '\0';
+    char *tab = strchr(line, '\t');
+    if (!tab) continue;
+    *tab = '\0';
+    int rank = cefr_rank_of(tab + 1);
+    if (!rank || !line[0]) continue;
+    size_t n = strlen(line) + 1;
+    if (used + n > arena_cap) break;
+    memcpy(g_level_arena + used, line, n);
+    g_levels[g_level_count].key = g_level_arena + used;
+    g_levels[g_level_count].rank = (unsigned char)rank;
+    g_level_count++;
+    used += n;
+  }
+  qsort(g_levels, (size_t)g_level_count, sizeof(LevelTag), cmp_level_tag);
+  return g_level_count > 0;
+}
+
+int lexicon_load_levels(const char *path) {
+  lexicon_free_levels();
+  if (!path) return 0;
+  FILE *f = fopen(path, "rb");
+  if (!f) return 0;
+  if (fseek(f, 0, SEEK_END) != 0) {
+    fclose(f);
+    return 0;
+  }
+  long sz = ftell(f);
+  if (sz <= 0 || fseek(f, 0, SEEK_SET) != 0) {
+    fclose(f);
+    return 0;
+  }
+  char *buf = (char *)malloc((size_t)sz + 1);
+  if (!buf || fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+    free(buf);
+    fclose(f);
+    return 0;
+  }
+  fclose(f);
+  buf[sz] = '\0';
+  int ok = lexicon_load_levels_mem(buf, (size_t)sz);
+  free(buf);
+  return ok;
+}
+
+int lexicon_level_rank(const char *key) {
+  if (!key || !g_levels || g_level_count <= 0) return 0;
+  char low[128];
+  lexicon_lower(key, low, sizeof(low));
+  int lo = 0, hi = g_level_count - 1;
+  while (lo <= hi) {
+    int mid = (lo + hi) / 2;
+    int cmp = strcmp(low, g_levels[mid].key);
+    if (cmp == 0) return g_levels[mid].rank;
+    if (cmp < 0) hi = mid - 1;
+    else lo = mid + 1;
+  }
+  return 0;
+}
+
+static int key_len(const char *key) {
+  int n = 0;
+  for (const unsigned char *p = (const unsigned char *)(key ? key : ""); *p; p++) {
+    if (*p != ' ') n++;
+  }
+  return n;
+}
+
+int lexicon_fits_level_lang(const char *lang, const char *key, short zipf, const char *level) {
+  int want = level_rank_of(level);
+  int tag = lexicon_level_rank(key);
+  int z = zipf;
+  int german = lang && strcmp(lang, "de") == 0;
+  int cap = german ? 420 : 480;
+  if (want == 4) cap = german ? 400 : 450;
+  else if (want == 5) cap = german ? 370 : 400;
+  else if (want >= 6) cap = german ? 345 : 340;
+  /* A high tag does not keep a still-common word inside an advanced level. */
+  if (z >= cap) return 0;
+  if (tag > 0) return tag >= want && tag <= want + 1;
+  if (key && strchr(key, ' ') && want >= 5 && z >= (german ? 320 : 330)) return 0;
+  if (z <= 0) return want >= 5 && key_len(key) >= 6;
+  /* German and English do not share the same frequency scale. */
+  if (german) {
+    if (want <= 3) return z >= 330 && z < 420;
+    if (want == 4) return z >= 300 && z < 385;
+    if (want == 5) return z >= 250 && z < 340;
+    return z >= 170 && z < 300;
+  }
+  if (want <= 3) return z >= 355 && z < 475;
+  if (want == 4) return z >= 315 && z < 425;
+  if (want == 5) return z >= 250 && z < 340;
+  return z >= 170 && z < 305;
+}
+
+int lexicon_fits_level(const char *key, short zipf, const char *level) {
+  return lexicon_fits_level_lang("en", key, zipf, level);
+}
+
 int lexicon_is_hard(const LexEntry *entry, const char *level) {
   if (!entry || !entry->gloss || !entry->gloss[0]) return 0;
-  int cutoff = 409;
-  if (level && strcmp(level, "B2") == 0) cutoff = 370;
-  else if (level && strcmp(level, "C1") == 0) cutoff = 340;
-  else if (level && strcmp(level, "C2") == 0) cutoff = 315;
-  if (entry->zipf == 0) return 1;
-  return entry->zipf < cutoff;
+  return lexicon_fits_level(entry->key, entry->zipf, level);
 }
 
 static int token_is_word(const char *token) {

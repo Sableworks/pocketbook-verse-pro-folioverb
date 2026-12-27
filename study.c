@@ -6,10 +6,51 @@
 #include <strings.h>
 
 void pref_default(PrefMix *mix) {
-  mix->meaning = 3;
-  mix->cloze = 3;
-  mix->phrase = 2;
-  mix->reverse = 2;
+  if (!mix) return;
+  for (int i = 0; i < EX_COUNT; i++) mix->weight[i] = 3;
+  mix->weight[EX_MEANING] = 4;
+  mix->weight[EX_CLOZE] = 4;
+  mix->weight[EX_REVERSE] = 4;
+  mix->weight[EX_CONTEXT] = 4;
+}
+
+void pref_from_profile(PrefMix *mix, const LearnerProfile *profile) {
+  pref_default(mix);
+  if (!mix || !profile || !profile->done) return;
+  int primary = profile->primary;
+  int secondary = profile->secondary;
+  for (int pass = 0; pass < 2; pass++) {
+    int type = pass == 0 ? primary : secondary;
+    int boost = pass == 0 ? 4 : 2;
+    if (type == MI_LING) {
+      mix->weight[EX_MEANING] += boost;
+      mix->weight[EX_REVERSE] += boost;
+      mix->weight[EX_CLOZE] += boost;
+      mix->weight[EX_CONTEXT] += boost;
+    } else if (type == MI_LOGIC) {
+      mix->weight[EX_MATCH] += boost;
+      mix->weight[EX_ORDER] += boost;
+      mix->weight[EX_CLOZE] += boost;
+    } else if (type == MI_SPATIAL) {
+      mix->weight[EX_GRID] += boost;
+      mix->weight[EX_MATCH] += boost;
+    } else if (type == MI_MUSIC) {
+      mix->weight[EX_RHYTHM] += boost;
+      mix->weight[EX_SEQUENCE] += boost;
+    } else if (type == MI_BODY) {
+      mix->weight[EX_SEQUENCE] += boost;
+      mix->weight[EX_ORDER] += boost;
+    } else if (type == MI_INTER) {
+      mix->weight[EX_CONTEXT] += boost;
+      mix->weight[EX_PHRASE] += boost;
+    } else if (type == MI_INTRA) {
+      mix->weight[EX_REVERSE] += boost;
+      mix->weight[EX_MEANING] += boost;
+    } else if (type == MI_NAT) {
+      mix->weight[EX_MATCH] += boost;
+      mix->weight[EX_CONTEXT] += boost;
+    }
+  }
 }
 
 static unsigned rnd(unsigned *seed) {
@@ -26,22 +67,6 @@ static void clip(char *dst, int cap, const char *src) {
   dst[n] = '\0';
 }
 
-static int pick_kind(const StudyItem *item, const PrefMix *mix, unsigned *seed) {
-  int w[4];
-  w[EX_MEANING] = mix->meaning > 0 ? mix->meaning : 0;
-  w[EX_CLOZE] = mix->cloze > 0 ? mix->cloze : 0;
-  w[EX_PHRASE] = item->phrase && mix->phrase > 0 ? mix->phrase : 0;
-  w[EX_REVERSE] = mix->reverse > 0 ? mix->reverse : 0;
-  int total = w[0] + w[1] + w[2] + w[3];
-  if (total <= 0) return EX_MEANING;
-  int roll = (int)(rnd(seed) % (unsigned)total);
-  for (int i = 0; i < 4; i++) {
-    if (roll < w[i]) return i;
-    roll -= w[i];
-  }
-  return EX_MEANING;
-}
-
 static char *find_ci(char *hay, const char *needle) {
   if (!hay || !needle || !needle[0]) return NULL;
   size_t n = strlen(needle);
@@ -49,6 +74,40 @@ static char *find_ci(char *hay, const char *needle) {
     if (strncasecmp(p, needle, n) == 0) return p;
   }
   return NULL;
+}
+
+static void focus_text(char *text, int cap, const char *mark) {
+  if (!text || cap < 24) return;
+  int len = (int)strlen(text);
+  if (len <= 200) return;
+  char *hit = mark && mark[0] ? find_ci(text, mark) : NULL;
+  int at = hit ? (int)(hit - text) : len / 3;
+  int start = at > 70 ? at - 70 : 0;
+  int end = at + 110;
+  if (end > len) end = len;
+  while (start > 0 && text[start] != ' ') start--;
+  if (start > 0) start++;
+  while (end < len && text[end] && text[end] != ' ') end++;
+  char rebuilt[360];
+  int n = 0;
+  if (start > 0) {
+    rebuilt[n++] = '.';
+    rebuilt[n++] = '.';
+    rebuilt[n++] = '.';
+    rebuilt[n++] = ' ';
+  }
+  int take = end - start;
+  if (take > (int)sizeof(rebuilt) - n - 5) take = (int)sizeof(rebuilt) - n - 5;
+  memcpy(rebuilt + n, text + start, (size_t)take);
+  n += take;
+  if (end < len) {
+    rebuilt[n++] = ' ';
+    rebuilt[n++] = '.';
+    rebuilt[n++] = '.';
+    rebuilt[n++] = '.';
+  }
+  rebuilt[n] = '\0';
+  clip(text, cap, rebuilt);
 }
 
 static void cloze_sentence(const StudyItem *item, char *out, int cap) {
@@ -63,11 +122,66 @@ static void cloze_sentence(const StudyItem *item, char *out, int cap) {
     char rebuilt[360];
     snprintf(rebuilt, sizeof(rebuilt), "%.*s____%s", (int)before, out, hit + nlen);
     clip(out, cap, rebuilt);
+    focus_text(out, cap, "____");
     return;
   }
   char fallback[360];
   snprintf(fallback, sizeof(fallback), "____  %s", item->sentence);
   clip(out, cap, fallback);
+  focus_text(out, cap, "____");
+}
+
+static int is_vowel_char(unsigned char c) {
+  return c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || c == 'y';
+}
+
+static int diphthong(unsigned char a, unsigned char b) {
+  const char *pairs[] = {
+    "ai", "ay", "au", "aw", "ea", "ee", "ei", "ey", "ie", "oa", "oe",
+    "oi", "oy", "oo", "ou", "ow", "ue", "ui", "ae", "eu", NULL
+  };
+  for (int i = 0; pairs[i]; i++) {
+    if (a == (unsigned char)pairs[i][0] && b == (unsigned char)pairs[i][1]) return 1;
+  }
+  return 0;
+}
+
+int study_syllables(const char *word) {
+  unsigned char buf[80];
+  int n = 0, count = 0;
+  if (!word) return 1;
+  for (const unsigned char *p = (const unsigned char *)word; *p && n < (int)sizeof(buf) - 2; p++) {
+    unsigned char c = *p;
+    if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+    if (c == ' ' || c == '-') {
+      buf[n++] = ' ';
+      continue;
+    }
+    if (c == 0xC3 && p[1]) {
+      unsigned char u = p[1];
+      if (u == 0xA4 || u == 0x84) c = 'a';
+      else if (u == 0xB6 || u == 0x96) c = 'o';
+      else if (u == 0xBC || u == 0x9C) c = 'u';
+      else continue;
+      p++;
+    }
+    if ((c >= 'a' && c <= 'z') || c == '\'') buf[n++] = c;
+  }
+  buf[n] = '\0';
+  for (int i = 0; i < n; i++) {
+    if (buf[i] == ' ') continue;
+    if (!is_vowel_char(buf[i])) continue;
+    if (i > 0 && is_vowel_char(buf[i - 1]) && diphthong(buf[i - 1], buf[i])) continue;
+    if (buf[i] == 'e' && i == n - 1 && count > 0) continue;
+    if (buf[i] == 'e' && i + 1 < n && buf[i + 1] == ' ' && count > 0) continue;
+    count++;
+  }
+  return count > 0 ? count : 1;
+}
+
+static int syllable_count(const char *word) {
+  if (word && strchr(word, ' ')) return 0;
+  return study_syllables(word);
 }
 
 static int fill_distractors(const StudyPack *pack, int item_index, int reverse, char choice[4][96], int *correct, unsigned *seed) {
@@ -104,30 +218,257 @@ static int fill_distractors(const StudyPack *pack, int item_index, int reverse, 
   return 1;
 }
 
-int study_make_exercise(const StudyPack *pack, int item_index, const PrefMix *mix, unsigned seed, Exercise *out) {
+static int word_count(const char *text) {
+  int n = 0, in = 0;
+  for (const char *p = text ? text : ""; *p; p++) {
+    if (*p == ' ') in = 0;
+    else if (!in) {
+      in = 1;
+      n++;
+    }
+  }
+  return n;
+}
+
+static int split_tokens(const char *text, char token[6][40]) {
+  int n = 0;
+  const char *p = text ? text : "";
+  while (*p && n < 6) {
+    while (*p == ' ') p++;
+    if (!*p) break;
+    int i = 0;
+    while (*p && *p != ' ' && i < 39) token[n][i++] = *p++;
+    token[n][i] = '\0';
+    n++;
+    while (*p && *p != ' ') p++;
+  }
+  return n;
+}
+
+static int kind_ok(const StudyItem *item, int kind) {
+  if (kind == EX_PHRASE || kind == EX_ORDER) return item->phrase && word_count(item->lemma) >= 2;
+  if (kind == EX_MATCH || kind == EX_GRID || kind == EX_SEQUENCE) return 0;
+  return 1;
+}
+
+static int pick_kind(const StudyItem *item, const PrefMix *mix, unsigned *seed) {
+  int w[EX_COUNT];
+  int total = 0;
+  for (int i = 0; i < EX_COUNT; i++) {
+    w[i] = (mix && mix->weight[i] > 0 && kind_ok(item, i)) ? mix->weight[i] : 0;
+    total += w[i];
+  }
+  if (total <= 0) return item->phrase ? EX_CLOZE : EX_MEANING;
+  int roll = (int)(rnd(seed) % (unsigned)total);
+  for (int i = 0; i < EX_COUNT; i++) {
+    if (roll < w[i]) return i;
+    roll -= w[i];
+  }
+  return EX_MEANING;
+}
+
+int study_make_kind(const StudyPack *pack, int item_index, int kind, unsigned seed, Exercise *out) {
   if (!pack || !out || item_index < 0 || item_index >= pack->count) return 0;
   memset(out, 0, sizeof(*out));
   const StudyItem *item = &pack->items[item_index];
   unsigned s = seed ? seed : 1;
-  PrefMix local;
-  if (mix) local = *mix;
-  else pref_default(&local);
-  out->kind = pick_kind(item, &local, &s);
+  if (!kind_ok(item, kind)) kind = item->phrase ? EX_CLOZE : EX_CONTEXT;
+  out->kind = kind;
   out->item_index = item_index;
-  if (out->kind == EX_CLOZE || out->kind == EX_PHRASE) {
+  out->item_ids[0] = item_index;
+  out->pair_count = 1;
+  if (kind == EX_CLOZE || kind == EX_PHRASE) {
     cloze_sentence(item, out->prompt, sizeof(out->prompt));
-    clip(out->hint, sizeof(out->hint), item->gloss);
+    clip(out->hint, sizeof(out->hint), "Wybierz słowo, które uzupełnia zdanie z książki.");
     fill_distractors(pack, item_index, 1, out->choice, &out->correct, &s);
-  } else if (out->kind == EX_REVERSE) {
+  } else if (kind == EX_REVERSE) {
     clip(out->prompt, sizeof(out->prompt), item->gloss);
-    clip(out->hint, sizeof(out->hint), "Wybierz właściwe słowo.");
+    clip(out->hint, sizeof(out->hint), "Wybierz słowo z książki. Tłumaczenia nie ma obok.");
     fill_distractors(pack, item_index, 1, out->choice, &out->correct, &s);
+  } else if (kind == EX_CONTEXT) {
+    clip(out->prompt, sizeof(out->prompt), item->sentence);
+    focus_text(out->prompt, sizeof(out->prompt), item->surface[0] ? item->surface : item->lemma);
+    snprintf(out->hint, sizeof(out->hint), "Co znaczy w tym zdaniu: %s?", item->surface[0] ? item->surface : item->lemma);
+    fill_distractors(pack, item_index, 0, out->choice, &out->correct, &s);
+  } else if (kind == EX_ORDER) {
+    out->token_count = split_tokens(item->lemma, out->token);
+    for (int i = 0; i < out->token_count; i++) out->token_order[i] = i;
+    for (int i = out->token_count - 1; i > 0; i--) {
+      int j = (int)(rnd(&s) % (unsigned)(i + 1));
+      int tmp = out->token_order[i];
+      out->token_order[i] = out->token_order[j];
+      out->token_order[j] = tmp;
+    }
+    clip(out->prompt, sizeof(out->prompt), item->gloss);
+    clip(out->hint, sizeof(out->hint), "Ułóż wyrażenie z książki, tapając części we właściwej kolejności.");
+  } else if (kind == EX_RHYTHM) {
+    int target = syllable_count(item->lemma);
+    int match = -1;
+    for (int tries = 0; tries < 40 && match < 0; tries++) {
+      int j = pack->count ? (int)(rnd(&s) % (unsigned)pack->count) : 0;
+      if (j == item_index) continue;
+      if (strcmp(pack->items[j].lemma, item->lemma) == 0) continue;
+      if (syllable_count(pack->items[j].lemma) == target) match = j;
+    }
+    if (match < 0) {
+      for (int j = 0; j < pack->count; j++) {
+        if (j == item_index || strcmp(pack->items[j].lemma, item->lemma) == 0) continue;
+        if (syllable_count(pack->items[j].lemma) == target) {
+          match = j;
+          break;
+        }
+      }
+    }
+    if (match < 0) return study_make_kind(pack, item_index, EX_MEANING, seed + 1u, out);
+    if (target == 1) snprintf(out->prompt, sizeof(out->prompt), "Które słowo ma 1 sylabę?");
+    else if (target >= 2 && target <= 4) snprintf(out->prompt, sizeof(out->prompt), "Które słowo ma %d sylaby?", target);
+    else snprintf(out->prompt, sizeof(out->prompt), "Które słowo ma %d sylab?", target);
+    clip(out->hint, sizeof(out->hint), "Policz sylaby. Właściwe słowo jest inne niż to z karty.");
+    int slot = (int)(rnd(&s) % 4u);
+    clip(out->choice[slot], 96, pack->items[match].lemma);
+    out->correct = slot;
+    int filled = 1;
+    for (int tries = 0; tries < 60 && filled < 4; tries++) {
+      int j = pack->count ? (int)(rnd(&s) % (unsigned)pack->count) : 0;
+      if (j == item_index || j == match) continue;
+      if (strcmp(pack->items[j].lemma, item->lemma) == 0) continue;
+      if (syllable_count(pack->items[j].lemma) == target) continue;
+      int empty = -1;
+      for (int c = 0; c < 4; c++) if (!out->choice[c][0]) empty = c;
+      if (empty < 0) break;
+      int dup = 0;
+      for (int c = 0; c < 4; c++) if (strcmp(out->choice[c], pack->items[j].lemma) == 0) dup = 1;
+      if (dup) continue;
+      clip(out->choice[empty], 96, pack->items[j].lemma);
+      filled++;
+    }
+    for (int c = 0; c < 4; c++) if (!out->choice[c][0]) clip(out->choice[c], 96, "—");
   } else {
+    char sentence[280];
     clip(out->prompt, sizeof(out->prompt), item->lemma);
-    clip(out->hint, sizeof(out->hint), item->sentence);
+    clip(sentence, sizeof(sentence), item->sentence);
+    focus_text(sentence, sizeof(sentence), item->surface[0] ? item->surface : item->lemma);
+    clip(out->hint, sizeof(out->hint), sentence);
     fill_distractors(pack, item_index, 0, out->choice, &out->correct, &s);
   }
   return 1;
+}
+
+int study_make_exercise(const StudyPack *pack, int item_index, const PrefMix *mix, unsigned seed, Exercise *out) {
+  if (!pack || item_index < 0 || item_index >= pack->count) return 0;
+  unsigned s = seed ? seed : 1;
+  PrefMix local;
+  if (mix) local = *mix;
+  else pref_default(&local);
+  int kind = pick_kind(&pack->items[item_index], &local, &s);
+  return study_make_kind(pack, item_index, kind, seed, out);
+}
+
+static void shuffle_ids(int *ids, int n, unsigned *seed) {
+  for (int i = n - 1; i > 0; i--) {
+    int j = (int)(rnd(seed) % (unsigned)(i + 1));
+    int tmp = ids[i];
+    ids[i] = ids[j];
+    ids[j] = tmp;
+  }
+}
+
+int study_make_match(const StudyPack *pack, const int *ids, int n, unsigned seed, Exercise *out) {
+  if (!pack || !ids || !out || n < 2) return 0;
+  if (n > 4) n = 4;
+  memset(out, 0, sizeof(*out));
+  unsigned s = seed ? seed : 1;
+  out->kind = EX_MATCH;
+  out->pair_count = n;
+  out->item_index = ids[0];
+  int order[4] = {0, 1, 2, 3};
+  shuffle_ids(order, n, &s);
+  for (int i = 0; i < n; i++) {
+    out->item_ids[i] = ids[i];
+    clip(out->left[i], 80, pack->items[ids[i]].lemma);
+    {
+      char brief[36];
+      const char *gloss = pack->items[ids[i]].gloss;
+      int n = 0;
+      while (gloss[n] && n < 30) n++;
+      if (gloss[n]) {
+        while (n > 12 && gloss[n] != ' ' && gloss[n] != ';' && gloss[n] != ',') n--;
+        memcpy(brief, gloss, (size_t)n);
+        brief[n] = '\0';
+        if (n < 33) {
+          brief[n++] = '.';
+          brief[n++] = '.';
+          brief[n++] = '.';
+          brief[n] = '\0';
+        }
+      } else {
+        clip(brief, (int)sizeof(brief), gloss);
+      }
+      clip(out->right[order[i]], 96, brief[0] ? brief : gloss);
+    }
+    out->right_of[i] = order[i];
+  }
+  clip(out->prompt, sizeof(out->prompt), "Dopasuj słowa do znaczeń.");
+  clip(out->hint, sizeof(out->hint), "Tapnij słowo, potem jego znaczenie.");
+  return 1;
+}
+
+int study_make_grid(const StudyPack *pack, const int *ids, int n, unsigned seed, Exercise *out) {
+  if (!pack || !ids || !out || n < 4) return 0;
+  memset(out, 0, sizeof(*out));
+  unsigned s = seed ? seed : 1;
+  out->kind = EX_GRID;
+  out->pair_count = 4;
+  out->item_index = ids[0];
+  int order[4] = {0, 1, 2, 3};
+  shuffle_ids(order, 4, &s);
+  for (int i = 0; i < 4; i++) {
+    out->item_ids[i] = ids[order[i]];
+    clip(out->left[i], 80, pack->items[ids[order[i]]].lemma);
+  }
+  int ask = (int)(rnd(&s) % 4u);
+  static const char *pos[] = { "u góry po lewej", "u góry po prawej", "na dole po lewej", "na dole po prawej" };
+  snprintf(out->prompt, sizeof(out->prompt), "Które słowo było %s?", pos[ask]);
+  clip(out->hint, sizeof(out->hint), "Najpierw zapamiętaj układ, potem odpowiesz z pamięci.");
+  int choice_order[4] = {0, 1, 2, 3};
+  shuffle_ids(choice_order, 4, &s);
+  for (int i = 0; i < 4; i++) {
+    clip(out->choice[i], 96, out->left[choice_order[i]]);
+    if (choice_order[i] == ask) out->correct = i;
+  }
+  out->item_index = out->item_ids[ask];
+  return 1;
+}
+
+int study_make_sequence(const StudyPack *pack, const int *ids, int n, unsigned seed, Exercise *out) {
+  if (!pack || !ids || !out || n < 3) return 0;
+  if (n > 4) n = 4;
+  memset(out, 0, sizeof(*out));
+  unsigned s = seed ? seed : 1;
+  out->kind = EX_SEQUENCE;
+  out->pair_count = n;
+  out->token_count = n;
+  out->item_index = ids[0];
+  for (int i = 0; i < n; i++) {
+    out->item_ids[i] = ids[i];
+    clip(out->token[i], 40, pack->items[ids[i]].lemma);
+    out->token_order[i] = i;
+  }
+  shuffle_ids(out->token_order, n, &s);
+  clip(out->prompt, sizeof(out->prompt), "Zapamiętaj kolejność, potem odtwórz ją tapnięciami.");
+  clip(out->hint, sizeof(out->hint), "Najpierw zobaczysz słowa, potem ułożysz je w tej samej kolejności.");
+  return 1;
+}
+
+int study_batch_ids(const StudyPack *pack, int batch, int *ids, int cap) {
+  int n = 0;
+  int slot = 0;
+  int idx;
+  while ((idx = study_item_at_batch(pack, batch, slot)) >= 0 && n < cap) {
+    ids[n++] = idx;
+    slot++;
+  }
+  return n;
 }
 
 int study_item_at_batch(const StudyPack *pack, int batch, int slot) {
